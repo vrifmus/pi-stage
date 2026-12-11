@@ -1,0 +1,16 @@
+{
+  "name": "pi-stage",
+  "private": true,
+  "pi": {
+    "extensions": ["./node_modules/pi-intercom/index.ts", "./index.ts"],
+    "skills": ["./node_modules/pi-intercom/skills"]
+  },
+  "dependencies": {
+    "pi-intercom": "0.19.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  }
+}

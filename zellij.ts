@@ -1,0 +1,119 @@
+import { randomUUID } from "node:crypto";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+
+const placements = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"] as const;
+const ownership = Symbol.for("inlay/pi-stage/zellij-launch-v1");
+type OwnedPane = { session: string; pane: string; stageId: string; sourceId: string };
+const paneId = (id: string | undefined) => id && /^(?:terminal_)?\d+$/.test(id) ? `terminal_${id.replace(/^terminal_/, "")}` : undefined;
+
+async function waitForPane(directory: string, signal?: AbortSignal): Promise<string | undefined> {
+  for (let i = 0; i < 50 && !signal?.aborted; i++) {
+    const pane = await readFile(join(directory, "pane"), "utf8").catch(() => undefined);
+    if (pane && /^terminal_\d+$/.test(pane)) return pane;
+    await sleep(100);
+  }
+}
+
+export function ownedPane(stageId: string, sourceId: string): OwnedPane | undefined {
+  const launch = (globalThis as Record<symbol, OwnedPane | undefined>)[ownership];
+  if (launch?.stageId === stageId && launch.sourceId === sourceId &&
+      launch.session === process.env.ZELLIJ_SESSION_NAME && launch.pane === paneId(process.env.ZELLIJ_PANE_ID)) return launch;
+}
+
+export async function closeAfterAck(pi: ExtensionAPI, ctx: ExtensionContext, pane: OwnedPane) {
+  try {
+    const result = await pi.exec("zellij", ["--session", pane.session, "action", "close-pane", "--pane-id", pane.pane], { timeout: 5000 });
+    if (result.code === 0) return;
+  } catch { /* Leave the panel open on error. */ }
+  ctx.ui.notify("Итог записан, но панель не закрылась. Можно закрыть её вручную или повторить /stage-finish.", "warning");
+}
+
+function childArgs(ctx: ExtensionContext, stageId: string): string[] {
+  const args = ["--agent-dir", getAgentDir(), "--session-dir", ctx.sessionManager.getSessionDir(), "--session-id", stageId];
+  if (ctx.model) args.push("--model", `${ctx.model.provider}/${ctx.model.id}`);
+  // Copy resource options, never session/parent selectors, prompt arguments or CLI credentials.
+  const flags = new Set(["--offline", "--no-extensions", "-ne", "--no-mcp", "--no-context-files", "--no-skills", "-ns", "--no-prompt-templates", "-np", "--no-approve", "-na"]);
+  const argv = process.argv.slice(2);
+  for (let i = 0; i < argv.length && argv[i] !== "--"; i++) {
+    if (argv[i] === "-e" || argv[i] === "--extension") {
+      const extension = argv[++i];
+      if (extension) args.push("-e", extension);
+    } else if (flags.has(argv[i])) args.push(argv[i]);
+  }
+  return args;
+}
+
+export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext) => boolean) {
+  const wrapper = fileURLToPath(new URL("./pane-entry.mjs", import.meta.url));
+  let opening = false;
+  pi.registerTool({
+    name: "stage_open",
+    label: "Открыть чат этапа",
+    description: "После согласования задания и выбора отдельного чата предложить размещение нового Pi в Zellij. Не передаёт переписку и не запускает ничего при отмене.",
+    parameters: Type.Object({
+      name: Type.String({ description: "Короткое нейтральное имя этапа", maxLength: 60 }),
+      task: Type.String({ description: "Полное самодостаточное задание без переписки основного чата" }),
+    }),
+    executionMode: "sequential",
+    async execute(_callId, { name, task }, signal, _onUpdate, ctx) {
+      const report = (text: string, status: "opened" | "cancelled" | "unavailable" | "failed") => ({ content: [{ type: "text" as const, text }], details: { status } });
+      const cancelled = () => report("Запуск этапа отменён. Ничего не открыто.", "cancelled");
+      const session = process.env.ZELLIJ_SESSION_NAME;
+      const parent = paneId(process.env.ZELLIJ_PANE_ID);
+      if (ctx.mode !== "tui" || !session || !parent || !process.argv[1] || !valid(ctx)) return report("Нужна сохраняемая основная сессия Pi в локальном Zellij.", "unavailable");
+      if (opening || signal?.aborted) return cancelled();
+      name = name.trim();
+      if (!name || name.length > 60 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || !task.trim()) return report("Укажите короткое имя и непустое задание.", "failed");
+      opening = true;
+      let directory: string | undefined;
+      let started = false;
+      try {
+        const selected = await ctx.ui.select("Как открыть чат этапа в Zellij?", [...placements], { signal });
+        if (signal?.aborted || !selected || !placements.some((item) => item === selected) || !valid(ctx)) return cancelled();
+        const stageId = randomUUID();
+        directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
+        const file = join(directory, "launch.json");
+        const env = Object.fromEntries(["PI_INTERCOM_SCOPE_ID", "PI_INTERCOM_TRANSPORT", "PI_INTERCOM_TCP"].map((key) => [key, process.env[key] ?? null]));
+        await writeFile(file, JSON.stringify({
+          session, parent, stageId, sourceId: ctx.sessionManager.getSessionId(), name, task,
+          cli: resolve(process.argv[1]), args: childArgs(ctx, stageId), env,
+        }), { mode: 0o600, flag: "wx" });
+        if (signal?.aborted || !valid(ctx)) return cancelled();
+        const command = ["--", process.execPath, wrapper, file];
+        const tab = selected === placements[4];
+        const direction = selected === placements[2] ? ["--direction", "right"] : selected === placements[3] ? ["--direction", "down"] : [];
+        const layout = tab
+          ? ["new-tab", "--name", "pi-stage"]
+          : ["new-pane", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
+        const result = await pi.exec("zellij", ["--session", session, "action", ...layout, "--cwd", ctx.cwd, ...command], { timeout: 5000 });
+        const id = result.stdout.trim();
+        const failed = () => report("Zellij не подтвердил запуск панели. Проверьте панели вручную; повторного запуска не было.", "failed");
+        if (result.code !== 0 || !(tab ? /^\d+$/.test(id) : /^terminal_\d+$/.test(id))) return failed();
+        const pane = await waitForPane(directory, signal);
+        if (!pane) return failed();
+        if (tab) {
+          const listed = await pi.exec("zellij", ["--session", session, "action", "list-panes", "--all", "--json"], { timeout: 5000 });
+          const rows: unknown = JSON.parse(listed.stdout);
+          if (listed.code !== 0 || !Array.isArray(rows) || !rows.some((row) => row.is_plugin === false && `terminal_${row.id}` === pane && String(row.tab_id) === id)) return failed();
+        } else if (pane !== id) return failed();
+        if (signal?.aborted || !valid(ctx)) return failed();
+        await writeFile(join(directory, "start"), "", { mode: 0o600, flag: "wx" });
+        started = true;
+        const pending = directory;
+        setTimeout(() => { void rm(pending, { recursive: true, force: true }).catch(() => {}); }, 30_000).unref();
+        return report("Панель чата этапа открыта. Итог можно передать только после отдельного подтверждения в дочернем Pi.", "opened");
+      } catch {
+        return report("Не удалось подтвердить запуск панели Zellij. Повторного запуска не было.", "failed");
+      } finally {
+        opening = false;
+        if (directory && !started) await rm(directory, { recursive: true, force: true }).catch(() => {});
+      }
+    },
+  });
+}

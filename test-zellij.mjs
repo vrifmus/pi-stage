@@ -1,0 +1,243 @@
+// Native Windows/Zellij integration. No attached client, real ConPTY panes, synthetic provider.
+import assert from "node:assert/strict";
+import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+
+const [cliArg, ptyArg] = process.argv.slice(2);
+if (!cliArg || process.platform !== "win32") throw new Error("Usage on Windows: node test-zellij.mjs <Pi 1.9.0 cli.js> [directory containing pywinpty]");
+const cli = resolve(cliArg);
+const ptyPackages = ptyArg && resolve(ptyArg);
+const root = await mkdtemp(join(tmpdir(), "pi-stage-native-"));
+const session = `pi-stage-native-${randomUUID()}`;
+const agent = join(root, "agent"), config = join(root, "config.kdl"), audit = join(root, "audit.ts");
+const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl");
+const stagePackage = fileURLToPath(new URL(".", import.meta.url));
+const sourceId = randomUUID(), decoyId = randomUUID();
+const title = 'Этап & $(fixture) "тест"';
+const task = '@literal.md\n--resume\nТолько синтетическое задание & $(fixture) "тест". Покажи проверки, спроси о приёмке, после неё вызови stage_ready и выдай отдельный итог. /stage-finish вводит пользователь.';
+const resultText = "Полный синтетический итог из настоящей панели.";
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PI_|OPENAI_|ANTHROPIC_|ZELLIJ|TERM_PROGRAM|MSYSTEM|NODE_)/.test(k)));
+Object.assign(env, { ZELLIJ_CONFIG_DIR: root, ZELLIJ_CONFIG_FILE: config, PI_CODING_AGENT_DIR: agent,
+  PI_INTERCOM_SCOPE_ID: session, PI_STAGE_TEST_DROP_FIRST_ACK: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" });
+const command = promisify(execFile);
+const z = async (...args) => (await command("zellij", ["--config", config, ...args], { cwd: root, env, timeout: 5000 })).stdout.trim();
+const action = (...args) => z("--session", session, "action", ...args);
+async function until(description, check) {
+  for (let i = 0; i < 100; i++) {
+    const value = await check();
+    if (value) return value;
+    await sleep(120);
+  }
+  assert.fail(description);
+}
+const screen = (pane) => action("dump-screen", "--pane-id", pane);
+const visible = (pane, text) => until(`На экране нет ${text}`, async () => (await screen(pane)).includes(text));
+const keys = (pane, ...code) => action("write", "--pane-id", pane, ...code.map(String));
+const text = (pane, value) => action("write-chars", "--pane-id", pane, "--", value);
+async function enter(pane, value) { await text(pane, value); await keys(pane, 13); }
+const panes = async () => (await action("list-panes", "--json", "--all"));
+const paneIdentities = async () => JSON.parse(await panes()).map(({ tab_id, id, is_plugin }) => `${tab_id}:${id}:${is_plugin}`).sort();
+const records = async (path) => (await readFile(path, "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line));
+const results = async () => (await records(source)).filter((entry) => entry.customType === "pi-stage/result-v1");
+const fixtureRequests = [];
+let step = 0;
+const server = createServer(async (req, res) => {
+  let body = "";
+  for await (const chunk of req) body += chunk;
+  const { messages } = JSON.parse(body);
+  fixtureRequests.push(messages);
+  const content = messages.filter((m) => m.role === "user").at(-1)?.content;
+  const input = typeof content === "string" ? content : JSON.stringify(content);
+  const hasToolResult = messages.at(-1)?.role === "tool";
+  let tool;
+  if (!hasToolResult && input?.includes('LAUNCH_FIXTURE')) tool = ['stage_open', { name: title, task }];
+  else if (!hasToolResult && input?.includes('Заверши этап')) tool = ['stage_ready', {}];
+  const delta = tool ? { role: "assistant", tool_calls: [{ index: 0, id: `test_${++step}`, type: "function", function: { name: tool[0], arguments: JSON.stringify(tool[1]) } }] }
+    : { role: "assistant", content: input?.includes("Заверши этап") ? resultText : "FIXTURE_READY" };
+  const sse = (delta, finish_reason) => `data: ${JSON.stringify({ id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1,
+    model: "local-fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
+  res.writeHead(200, { "content-type": "text/event-stream" }).end(sse(delta, null) + sse({}, tool ? "tool_calls" : "stop") + "data: [DONE]\n\n");
+});
+
+let native;
+try {
+  await mkdir(agent);
+  await writeFile(config, "session_serialization false\nweb_server false\nshow_startup_tips false\nshow_release_notes false\n");
+  await writeFile(audit, `import { readFileSync } from 'node:fs';
+export default (pi) => {
+  let channel;
+  pi.on('session_start', (_ev, ctx) => {
+    if (ctx.sessionManager.getSessionId() !== ${JSON.stringify(decoyId)}) return;
+    pi.events.emit('intercom:extension-register', {
+      namespace: 'inlay/pi-stage/v1/${sourceId}', ownerEligible: false, onReady: (value) => { channel = value; }, onEvent() {},
+    });
+  });
+  pi.registerCommand('fixture-foreign-ack', { description: 'Send exact payload from a non-owner', handler: async (_args, ctx) => {
+    const { stageId, sourceId, hash } = JSON.parse(readFileSync(${JSON.stringify(join(root, "foreign.json"))}, 'utf8'));
+    channel.publish({ kind: 'ack', stageId, sourceId, hash }, { audience: 'capable' });
+    ctx.ui.notify('FOREIGN_SENT', 'info');
+  }});
+};`);
+  for (const [file, id, marker] of [[source, sourceId, "SOURCE_HISTORY_MARKER"], [decoy, decoyId, "DECOY_HISTORY_MARKER"]]) {
+    const timestamp = "2026-01-01T00:00:00.000Z";
+    const content = (text) => [{ type: "text", text }];
+    const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    await writeFile(file, [
+      { type: "session", version: 3, id, timestamp, cwd: root },
+      { type: "message", id: "abcd0001", parentId: null, timestamp, message: { role: "user", content: content(marker), timestamp: 1 } },
+      { type: "message", id: "abcd0002", parentId: "abcd0001", timestamp, message: { role: "assistant", content: content("INITIAL_FIXTURE"), timestamp: 2, stopReason: "stop", api: "openai-completions", provider: "fixture", model: "local-fixture", usage } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+  }
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { fixture: {
+    baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "synthetic-key-do-not-use", models: [{ id: "local-fixture" }],
+  } } }));
+  const cliArgs = [cli, "--offline", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-approve",
+    "--model", "fixture/local-fixture", "--session-dir", root, "--no-extensions", "-e", audit, "-e", stagePackage];
+  const start = ["--config", config, "attach", ptyPackages ? "--create" : "--create-background", session, "--", process.execPath, ...cliArgs, "--session", source];
+  const options = { cwd: root, env, stdio: "ignore" };
+  if (ptyPackages) {
+    const zellijExe = (await command("where.exe", ["zellij"], options)).stdout.trim().split(/\r?\n/)[0];
+    const driver = `import sys
+sys.path.insert(0, sys.argv[1])
+from winpty import PtyProcess
+p = PtyProcess.spawn(sys.argv[2:], dimensions=(42, 140))
+try:
+    while p.isalive(): p.read()
+except EOFError:
+    pass`;
+    native = spawn("python", ["-c", driver, ptyPackages, zellijExe, ...start], options);
+  } else native = spawn("zellij", start, options);
+  native.on("error", () => {});
+  native.unref();
+  const parent = "terminal_0";
+  await until("Изолированная панель Pi не открылась", async () => {
+    try { return (await screen(parent)).includes("INITIAL_FIXTURE"); } catch { return false; }
+  });
+  const extra = await action("new-pane", "--floating", "--name", "unrelated", "--cwd", root, "--", process.execPath, "-e", "setInterval(()=>{},1000)");
+  assert.match(extra, /^terminal_\d+$/);
+  const manual = await action("new-pane", "--floating", "--name", "manual-pi", "--cwd", root, "--", process.execPath, ...cliArgs, "--session", decoy);
+  assert.match(manual, /^terminal_\d+$/);
+  await visible(manual, "INITIAL_FIXTURE");
+  await action("hide-floating-panes", "--tab-id", "0");
+  await sleep(500);
+  const before = await paneIdentities();
+  await enter(parent, "LAUNCH_FIXTURE_CANCEL");
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await keys(parent, 27);
+  await visible(parent, "отменён");
+  assert.deepEqual(await paneIdentities(), before, "Cancellation changed the panes");
+  assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
+  console.log("PASS: отмена размещения в нативном Zellij — новых панелей и сессий нет");
+
+  await enter(parent, "LAUNCH_FIXTURE_OPEN");
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  // Auto, Stack, Right split, Lower split, Tab.
+  for (let i = 0; i < (ptyPackages ? 4 : 3); i++) await keys(parent, 27, 91, 66);
+  await keys(parent, 13);
+  const stageFile = await until("Pi не записал новую историю этапа", async () => {
+    const file = (await readdir(root)).find((f) => f.endsWith(".jsonl") && !["source.jsonl", "decoy.jsonl"].includes(f));
+    if (file) return join(root, file);
+    const sourceRecords = await records(source);
+    const last = sourceRecords.findLast((entry) => entry.message?.toolName === 'stage_open');
+    if (last?.message.details?.status === 'failed') assert.fail(last.message.content[0].text);
+  });
+  const entries = await records(stageFile);
+  assert.equal(entries.find((e) => e.type === "session_info")?.name, title);
+  assert.equal(entries[0].parentSession, undefined);
+  const initialText = entries.find((e) => e.message?.role === "user").message.content[0].text;
+  assert.ok(initialText.endsWith(task), `Искажение задания: ${JSON.stringify(initialText)}`);
+  assert.doesNotMatch(JSON.stringify(entries), /SOURCE_HISTORY_MARKER|DECOY_HISTORY_MARKER/);
+  await until("Задание не дошло до тестового провайдера без истории источника", () => fixtureRequests.some((request) => !JSON.stringify(request).includes("SOURCE_HISTORY_MARKER") && JSON.stringify(request).includes("@literal.md")));
+  const child = await until("Автоматическая панель не найдена", async () => {
+    const rows = JSON.parse(await panes());
+    const candidate = rows.find((row) => row.title === "pi-stage" && !row.is_plugin) ?? rows.find((row) => row.id !== undefined && !row.is_plugin && ![parent, extra, manual].includes(`terminal_${row.id}`));
+    if (candidate) return `terminal_${candidate.id}`;
+  });
+  assert.ok(![parent, extra, manual].includes(child));
+  await visible(child, "FIXTURE_READY");
+  await enter(child, '/stage-finish');
+  await visible(child, 'Сначала подтвердите завершение');
+  assert.ok(!(await screen(child)).includes('┌─ Итог'));
+  await enter(child, "Заверши этап");
+  await until("Не сохранена приёмка", async () => (await records(stageFile)).some((e) => e.customType === "pi-stage/accepted-v1"));
+  assert.ok(!(await screen(child)).includes('┌─ Итог'), 'Acceptance opened the preview automatically');
+  await enter(child, "/stage-finish");
+  await visible(child, "┌─ Итог");
+  await keys(child, 27);
+  assert.equal((await results()).length, 0);
+  console.log(`PASS: новая интерактивная панель (${ptyPackages ? "вкладка" : "сплит снизу"}), отдельное имя и задание без истории; Esc без передачи`);
+
+  async function send() { await enter(child, "/stage-finish"); await visible(child, "┌─ Итог"); await keys(child, 9); await keys(child, 13); }
+  const callsBeforeSend = fixtureRequests.length;
+  await send();
+  const [delivered] = await until("Основной Pi не записал результат", async () => { const entries = await results(); if (entries.length) return entries; });
+  assert.equal(delivered.content, resultText);
+  await writeFile(join(root, "foreign.json"), JSON.stringify(delivered.details));
+  await enter(manual, "/fixture-foreign-ack");
+  await visible(manual, "FOREIGN_SENT");
+  await visible(child, "Нет подтверждения записи");
+  assert.equal((await results()).length, 1);
+  await send();
+  await until("Подтверждённая панель не закрылась", async () => {
+    const rows = JSON.parse(await panes());
+    return !rows.some((row) => !row.is_plugin && `terminal_${row.id}` === child);
+  });
+  assert.deepEqual(await results(), [delivered]);
+  assert.equal(fixtureRequests.length, callsBeforeSend, 'Delivery or ACK triggered a model turn');
+  await screen(parent); await screen(extra); await screen(manual);
+  console.log("PASS: чужой ACK не закрывает панель; после потери ACK повтор без дубля закрыл только нужную панель");
+
+  const independentId = randomUUID();
+  const manualEntry = join(root, "manual.mjs");
+  await writeFile(manualEntry, `import { pathToFileURL } from 'node:url';
+process.env.PI_STAGE_NAME = 'Ручной этап';
+process.env.PI_STAGE_SOURCE_ID = ${JSON.stringify(sourceId)};
+process.argv.splice(1, 1);
+await import(pathToFileURL(process.argv[1]).href);`);
+  const linked = await action("new-pane", "--tab-id", "0", "--direction", "down", "--cwd", root,
+    "--", process.execPath, manualEntry, ...cliArgs, "--session-id", independentId, "MANUAL_LINK_FIXTURE");
+  assert.match(linked, /^terminal_\d+$/);
+  await visible(linked, "FIXTURE_READY");
+  const manualFile = await until("Не создана связанная ручная сессия", async () => {
+    const file = (await readdir(root)).find((f) => f.endsWith(`${independentId}.jsonl`));
+    if (file) return join(root, file);
+  });
+  await enter(linked, "Заверши этап");
+  await until("Нет приёмки ручного этапа", async () => (await records(manualFile)).some((e) => e.customType === "pi-stage/accepted-v1"));
+  await enter(linked, "/stage-finish");
+  await visible(linked, "┌─ Итог");
+  await keys(linked, 9); await keys(linked, 13);
+  await visible(linked, "подтвердила запись");
+  assert.equal((await results()).length, 2);
+  assert.ok(JSON.parse(await panes()).some((row) => !row.is_plugin && !row.exited && `terminal_${row.id}` === linked));
+  console.log("PASS: вручную запущенный связанный Pi получил корректный ACK, но его панель осталась открыта");
+} catch (error) {
+  if (native) {
+    const rows = JSON.parse(await panes().catch(() => '[]'));
+    console.log('DIAG_PANES', rows.map(({id, is_plugin, exited, tab_id, pane_rows, pane_columns}) => ({id, is_plugin, exited, tab_id, pane_rows, pane_columns})));
+    console.log('DIAG_SOURCE_TOOLS', (await records(source)).filter((e) => e.message?.role === 'toolResult').map((e) => e.message.content[0]?.text));
+    for (const row of rows.filter((r) => !r.is_plugin)) {
+      const screenText = await screen(row.pane_id ?? `terminal_${row.id}`).catch(() => '');
+      console.log('DIAG_SCREEN', screenText.match(/^[^\n]*?(?:pi-stage:|Error:|Cannot|command not found|Как открыть чат этапа|FIXTURE_READY|Увеличьте|не удалось|Итог|приёмк|подтвержден)[^\n]*/gim)?.map((line) => line.replaceAll(root, '<tmp>')));
+    }
+  }
+  throw error;
+} finally {
+  if (native) {
+    await z("delete-session", "--force", session).catch(() => {});
+    if (native.exitCode === null) native.kill();
+  }
+  server.closeAllConnections();
+  server.close();
+  await rm(root, { force: true, recursive: true, maxRetries: 10, retryDelay: 200 });
+}
