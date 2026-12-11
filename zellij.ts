@@ -6,8 +6,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { focusStage, observeSource } from "./zellij-focus.ts";
 
 const placements = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"] as const;
+const openModes = ["Открыть и перейти", "Открыть в фоне"] as const;
 const ownership = Symbol.for("inlay/pi-stage/zellij-launch-v1");
 type OwnedPane = { session: string; pane: string; stageId: string; sourceId: string };
 const paneId = (id: string | undefined) => id && /^(?:terminal_)?\d+$/.test(id) ? `terminal_${id.replace(/^terminal_/, "")}` : undefined;
@@ -55,7 +57,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
   pi.registerTool({
     name: "stage_open",
     label: "Открыть чат этапа",
-    description: "После согласования задания и выбора отдельного чата предложить размещение нового Pi в Zellij. Не передаёт переписку и не запускает ничего при отмене.",
+    description: "После согласования отдельного чата предложить размещение нового Pi в Zellij и выбор перевода ввода. Не передаёт переписку и не запускает ничего при отмене.",
     parameters: Type.Object({
       name: Type.String({ description: "Короткое нейтральное имя этапа", maxLength: 60 }),
       task: Type.String({ description: "Полное самодостаточное задание без переписки основного чата" }),
@@ -73,9 +75,18 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       opening = true;
       let directory: string | undefined;
       let started = false;
+      let observed: ReturnType<typeof observeSource> | undefined;
       try {
+        try { observed = observeSource(session, parent, signal); }
+        catch { /* Missing focus observation must not prevent launch. */ }
         const selected = await ctx.ui.select("Как открыть чат этапа в Zellij?", [...placements], { signal });
         if (signal?.aborted || !selected || !placements.some((item) => item === selected) || !valid(ctx)) return cancelled();
+        const mode = await ctx.ui.select("Перевести ввод в чат этапа? Zellij может сменить фокус при создании панели.", [...openModes], { signal });
+        if (signal?.aborted || !openModes.some((item) => item === mode) || !valid(ctx)) return cancelled();
+        if (mode === openModes[1]) {
+          observed?.stop();
+          observed = undefined;
+        }
         const stageId = randomUUID();
         directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
         const file = join(directory, "launch.json");
@@ -89,8 +100,9 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
         const tab = selected === placements[4];
         const direction = selected === placements[2] ? ["--direction", "right"] : selected === placements[3] ? ["--direction", "down"] : [];
         const layout = tab
-          ? ["new-tab", "--name", "pi-stage"]
-          : ["new-pane", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
+          ? ["new-tab", "--no-focus", "--name", "pi-stage"]
+          : ["new-pane", "--no-focus", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
+        const client = observed?.client;
         const result = await pi.exec("zellij", ["--session", session, "action", ...layout, "--cwd", ctx.cwd, ...command], { timeout: 5000 });
         const id = result.stdout.trim();
         const failed = () => report("Zellij не подтвердил запуск панели. Проверьте панели вручную; повторного запуска не было.", "failed");
@@ -105,6 +117,10 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
         if (signal?.aborted || !valid(ctx)) return failed();
         await writeFile(join(directory, "start"), "", { mode: 0o600, flag: "wx" });
         started = true;
+        if (observed) {
+          void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal);
+          observed = undefined; // Focus owns the observation and never gates launch.
+        }
         const pending = directory;
         setTimeout(() => { void rm(pending, { recursive: true, force: true }).catch(() => {}); }, 30_000).unref();
         return report("Панель чата этапа открыта. Итог можно передать только после отдельного подтверждения в дочернем Pi.", "opened");
@@ -112,6 +128,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
         return report("Не удалось подтвердить запуск панели Zellij. Повторного запуска не было.", "failed");
       } finally {
         opening = false;
+        observed?.stop();
         if (directory && !started) await rm(directory, { recursive: true, force: true }).catch(() => {});
       }
     },

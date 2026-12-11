@@ -52,13 +52,118 @@ const server = createServer(async (req, res) => {
     res.writeHead(400).end();
   }
 });
-await writeFile(audit, `import { preview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
+function checkProgressRender(render, visibleWidth, stripVTControlCharacters) {
+  const colors = { border: 1, dim: 2, warning: 3, accent: 4, success: 5, text: 6 };
+  const fg = (color, text) => `\x1b[38;5;${colors[color]}m${text}\x1b[39m`;
+  const theme = { fg };
+  const phases = [
+    ["starting", "Запуск", "dim"], ["waiting", "Ждёт ввода", "dim"],
+    ["working", "В работе", "accent"], ["tool", "Инструмент", "accent"],
+    ["ready", "Итог готов", "success"], ["stale", "Нет связи", "warning"],
+  ];
+  const box = (row, width, extra = 0) => {
+    const lines = render([row], extra, width, theme);
+    for (const [i, line] of lines.entries()) {
+      assert.equal(visibleWidth(line), width);
+      const [left, right] = i === 0 ? "┌┐" : i === lines.length - 1 ? "└┘" : "││";
+      const plain = stripVTControlCharacters(line);
+      assert.ok(plain.startsWith(left) && plain.endsWith(right));
+    }
+    return lines;
+  };
+  const name = "界👩‍💻e\u0301";
+  for (const [phase, status, color] of phases) {
+    const row = { name, phase };
+    const normal = box(row, 32, 2);
+    assert.equal(normal.length, 4);
+    assert.equal(normal[1], fg("border", "│") + " " + fg(color, "●") + " " + fg("text", name) +
+      " ".repeat(26 - visibleWidth(name) - visibleWidth(status)) + fg(color, status) + " " + fg("border", "│"));
+    assert.ok(normal[2].includes(fg("dim", " +2")));
+    const narrow = box(row, 16);
+    assert.equal(narrow.length, 4);
+    assert.ok(narrow[1].includes(fg(color, "●") + " " + fg("text", name)));
+    assert.ok(narrow[2].includes(fg(color, status)));
+    assert.match(stripVTControlCharacters(narrow[2]), / +│$/u);
+  }
+  const row = { name: name.repeat(8), phase: "working" };
+  const normal = box(row, 32);
+  const narrow = box(row, 16);
+  assert.match(stripVTControlCharacters(normal[1]), /^│ ● 界👩‍💻e\u0301.*\.{3} {2,}В работе │$/u);
+  assert.match(stripVTControlCharacters(narrow[1]), /^│ ● 界👩‍💻e\u0301.*\.{3} +│$/u);
+  for (let width = 4; width < 16; width++) box(row, width);
+  assert.equal(stripVTControlCharacters(box({ name: "А", phase: "ready" }, 5)[1]), "│● А│");
+  assert.deepEqual(render([row], 0, 3, theme), []);
+}
+
+async function checkPreviewFocus(preview) {
+  for (const mode of ["missing", "non-callable", "restored", "changed", "none"]) {
+    const editor = {}, neighbor = {};
+    let focus = mode === "none" ? null : editor;
+    let widget, listener;
+    const changes = [];
+    const tui = {
+      terminal: { rows: 28 }, requestRender() {},
+      setFocus(component) { changes.push(component); focus = component; },
+    };
+    if (mode === "non-callable") tui.getFocusedComponent = false;
+    else if (mode !== "missing") tui.getFocusedComponent = function () { assert.equal(this, tui); return focus; };
+    const ctx = { ui: {
+      setWidget(_key, factory) {
+        widget?.dispose();
+        widget = factory?.(tui, { fg: (_color, text) => text });
+      },
+      onTerminalInput(fn) { listener = fn; return () => { listener = undefined; }; },
+    } };
+    const onlyInput = mode === "missing" || mode === "non-callable";
+    for (const action of ["default", "escape", "send", "abort"]) {
+      const previous = focus;
+      const controller = new AbortController();
+      const result = preview(ctx, Array.from({ length: 60 }, (_, i) => 'LINE_' + i).join('\n'),
+        "fixture", "Передать итог", undefined, controller.signal);
+      assert.equal(focus, onlyInput ? previous : widget);
+      const press = (key) => assert.deepEqual(listener(key), { consume: true });
+      assert.match(widget.render(60).join(' '), /LINE_0 /);
+      press('\x1b[6~');
+      assert.doesNotMatch(widget.render(60).join(' '), /LINE_0 /);
+      if (mode === "changed") focus = neighbor;
+      if (action === "escape" || action === "send") press('\t');
+      if (action === "abort") controller.abort();
+      else press(action === "escape" ? '\x1b' : '\r');
+      assert.equal(await result, action === "send");
+      assert.equal(focus, mode === "changed" ? neighbor : previous);
+      assert.equal(listener, undefined);
+      assert.equal(widget, undefined);
+    }
+    assert.equal(changes.length, onlyInput ? 0 : mode === "changed" ? 4 : 8);
+  }
+}
+
+await writeFile(audit, `import assert from "node:assert/strict";
+import { stripVTControlCharacters } from "node:util";
+import { visibleWidth } from "@earendil-works/pi-tui";
+import { render } from ${JSON.stringify(fileURLToPath(new URL("./progress.ts", import.meta.url)).replaceAll("\\", "/"))};
+import { preview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
+${checkProgressRender.toString()}
+${checkPreviewFocus.toString()}
 export default (pi) => {
+  pi.registerCommand('test-progress-render', { description: 'Check progress rendering and preview focus', handler: async (_args, ctx) => {
+    try {
+      checkProgressRender(render, visibleWidth, stripVTControlCharacters);
+      await checkPreviewFocus(preview);
+      ctx.ui.notify('PROGRESS_RENDER: OK', 'info');
+    } catch (error) {
+      ctx.ui.notify('PROGRESS_RENDER: ' + error.message, 'error');
+    }
+  }});
   pi.registerCommand('test-preview-copy', { description: 'Clipboard fixture', handler: async (_args, ctx) => {
     ctx.ui.setEditorText('EDITOR_MARKER');
     const text = ctx.sessionManager.getBranch().findLast((entry) => entry.message?.role === 'assistant').message.content[0].text;
-    await preview(ctx, text, 'fixture', 'Передать итог', true, new AbortController().signal,
+    await preview(ctx, text, 'fixture', 'Передать итог', undefined, new AbortController().signal,
       async (copied) => pi.appendEntry('pi-stage-test/copied', copied));
+  }});
+  pi.registerCommand('test-widget-frame', { description: 'Force a fresh TUI frame', handler: async (args, ctx) => {
+    process.stdout.columns = process.stdout.columns === 105 ? 104 : 105;
+    ctx.ui.notify('WIDGET_FRAME_' + args, 'info');
   }});
   pi.on('agent_start', () => pi.appendEntry('pi-stage-test/agent-start'));
   pi.on('tool_execution_start', async ({ toolName }) => {
@@ -75,6 +180,7 @@ const ids = { source: randomUUID(), stage: randomUUID(), decoy: randomUUID(), lo
 const summary = ["PREVIEW_START", "", ...Array.from({ length: 90 }, (_, i) => `строка ${String(i).padStart(2, "0")}: проверка длинного текста`), "", "PREVIEW_END"].join("\n");
 const files = {};
 const question = "Можно завершить этап?";
+const updated = summary.replace("строка 00", "НОВЫЙ ИТОГ 00");
 const long = `${"oversize\n".repeat(3000)}OVERSIZE_END`;
 for (const [name, text] of Object.entries({ source: "Original", stage: "# Подтверждённый итог этапа: черновик", decoy: "Decoy", short: question, long: question })) {
   const timestamp = "2026-01-01T00:00:00.000Z";
@@ -133,7 +239,7 @@ async function start(name, source, dropAck = false, responses = [], { stageName,
   await sleep(2000);
   if (width) terminal.send("\x15");
   terminal.send("/stage-id\r");
-  await terminal.expect(width ? ids[name].slice(0, 12) : ids[name]);
+  await terminal.expect(width ? ids[name].slice(0, 8) : ids[name]);
   return terminal;
 }
 async function stop(child) {
@@ -160,6 +266,17 @@ async function prompt(t, text) {
   const at = t.mark();
   t.send(`${text}\r`);
   await t.expect("TEST_SETTLED", at);
+  return at;
+}
+
+let frameId = 0;
+async function widgetFrame(t) {
+  const at = t.mark();
+  const id = ++frameId;
+  t.send(`/test-widget-frame ${id}\r`);
+  const marker = `WIDGET_FRAME_${id}`;
+  await t.expect(marker, at);
+  return t.text(at).split(marker).at(-1);
 }
 
 try {
@@ -172,16 +289,24 @@ try {
   const decoy = await start("decoy"); // Same cwd, agent directory, pool and broker; a different session ID.
   let stage = await start("stage", ids.source, false, [
     { ready: true }, { text: "Обычный ответ без приёмки" },
-    { text: `# Подтверждённый итог этапа: без сигнала\n\n${question}` },
-    { ready: true }, { text: "ABORTED_DRAFT", pause: true }, { text: "ORDINARY_AFTER_ABORT" },
-    { ready: true }, { text: summary }, { text: "NEWER_REPLY" },
+    { text: question }, { text: "# Подтверждённый итог этапа: без сигнала" },
+    { text: question }, { ready: true }, { text: "ABORTED_DRAFT", pause: true },
+    { text: "ORDINARY_AFTER_ABORT" }, { text: question }, { ready: true }, { text: summary },
+    { text: "NEWER_REPLY" }, { text: question }, { ready: true }, { text: updated },
   ], { stageName: "  Проверка доставки  " });
   let source = await start("source", undefined, false, [], { stageName: "Не имя получателя" });
   assert.deepEqual(await names("stage"), ["Проверка доставки"]);
   assert.deepEqual(await names("source"), []);
   await source.expect("┌─ Этапы");
-  await source.expect("Проверка доставки");
-  await source.expect("Ждёт ввода");
+  await source.expect("● Проверка доставки");
+  await source.expect("Ждёт ввода │");
+  const renderAt = source.mark();
+  source.send("/test-progress-render\r");
+  await source.expect("PROGRESS_RENDER:", renderAt);
+  const renderResult = source.text(renderAt).split(/\x1b\]8;;\x07|\r?\n/)
+    .find((line) => line.includes("PROGRESS_RENDER:"))?.trim();
+  assert.equal(renderResult, "PROGRESS_RENDER: OK");
+  console.log("PASS: цветовые фрагменты всех фаз, Unicode, перенос и отступы виджета");
   assert.ok(!source.text(0).includes("STAGE_FIRST_MESSAGE"));
   assert.ok(!decoy.text(0).includes("┌─ Этапы"));
   const activityRoot = join(agent, "pi-stage-activity-v1");
@@ -211,12 +336,13 @@ try {
 
   async function blocked() {
     const before = await records("stage");
+    const priorAcceptance = await accepted("stage");
     const at = stage.mark();
     stage.send("/stage-finish\r");
-    await stage.expect("Сначала подтвердите завершение в чате", at);
+    await stage.expect("Сначала дождитесь вопроса", at);
     assert.ok(!stage.text(at).includes("┌─ Итог"));
     assert.deepEqual(await records("stage"), before);
-    assert.deepEqual(await accepted("stage"), []);
+    assert.deepEqual(await accepted("stage"), priorAcceptance);
     assert.deepEqual(await frozen("stage"), []);
     assert.deepEqual(await received("source"), []);
     assert.deepEqual(await received("decoy"), []);
@@ -227,10 +353,12 @@ try {
   const latest = (await records("stage")).findLast((e) => e.message?.role === "assistant")?.message;
   assert.equal(rejected?.isError, true, `stage_ready must reject approval without the question (response: ${latest?.stopReason}, ${latest?.errorMessage ?? ""})`);
   await blocked();
+  await prompt(stage, "Покажи проверки");
   await prompt(stage, "Заверши этап"); // An ordinary assistant answer, despite explicit approval and an apparent heading.
   await blocked();
   console.log("PASS: черновик, «Да» без вопроса и обычный ответ без stage_ready не открывают предпросмотр и ничего не записывают командой");
 
+  await prompt(stage, "Повтори запрос приёмки");
   let at = stage.mark();
   widgetAt = source.mark();
   stage.send("Да\r"); // Directly answers the exact question, so the ready call succeeds.
@@ -247,13 +375,14 @@ try {
   await blocked();
   console.log("PASS: реальный Esc после stage_ready не утверждает ни прерванный ответ, ни следующий обычный ответ");
 
+  await prompt(stage, "Покажи результат и проверки");
   widgetAt = source.mark();
-  await prompt(stage, "Заверши этап");
+  at = await prompt(stage, "Да");
   await source.expect("Итог готов", widgetAt);
   const [binding] = await accepted("stage");
   assert.ok(binding);
   assert.equal((await records("stage")).find((e) => e.id === binding.data.replyId).message.content[0].text, summary);
-  at = await preview(stage);
+  await stage.expect("┌─ Итог", at);
   await stage.expect("│ PREVIEW_START", at);
   await stage.expect(`Получатель: ${ids.source}`, at);
   await stage.expect("└─", at);
@@ -289,33 +418,58 @@ try {
   await sleep(800);
   await preview(stage);
   await stage.expect("Исходная сессия недоступна.", await send(stage));
-  const outbox = await frozen("stage");
-  assert.equal(outbox[0].data.text, summary);
-  console.log("PASS: недоступный получатель; точный текст сохранён, этап открыт");
+  assert.deepEqual(await frozen("stage"), []);
+  console.log("PASS: недоступный получатель; без попытки публикации нет исходящего снимка, этап открыт");
 
   await prompt(stage, "Покажи новый ответ");
   assert.equal((await records("stage")).findLast((e) => e.message?.role === "assistant")?.message.content[0].text, "NEWER_REPLY");
+  await blocked();
+  await prompt(stage, "Покажи новые проверки и запроси приёмку");
+  at = await prompt(stage, "/stage-finish");
+  await stage.expect("│ НОВЫЙ ИТОГ 00", at);
+  const renewed = await accepted("stage");
+  assert.equal(renewed.length, 2);
+  assert.deepEqual(renewed[0], binding);
+  stage.send("\x1b");
+  await sleep(350);
   await stop(stage.child);
   stage = await start("stage", ids.source);
   assert.deepEqual(await names("stage"), ["Проверка доставки"]);
   source = await start("source", undefined, true);
   at = await preview(stage);
-  await stage.expect("│ PREVIEW_START", at);
+  await stage.expect("│ НОВЫЙ ИТОГ 00", at);
   at = stage.mark(); stage.send("\x1b[F"); await stage.expect("│ PREVIEW_END", at);
-  assert.deepEqual(await accepted("stage"), [binding]);
-  assert.deepEqual(await frozen("stage"), outbox);
+  assert.deepEqual(await accepted("stage"), renewed);
   await stage.expect("Нет подтверждения записи.", await send(stage));
   const first = await received("source");
   assert.equal(first.length, 1);
-  assert.equal(first[0].content, summary);
+  assert.equal(first[0].content, updated);
+  const outbox = await frozen("stage");
+  assert.equal(outbox[0]?.data.text, updated);
+  assert.equal(JSON.parse(await readFile(stageFile, "utf8")).phase, "ready");
+  assert.doesNotMatch(await widgetFrame(source), /┌─ Этапы|Проверка доставки|Нет связи/);
+
   await stop(source.child);
-  source = await start("source");
+  source = await start("source", undefined, false, [{ text: "Ручной текст получен" }]);
+  assert.doesNotMatch(source.text(0), /┌─ Этапы|Проверка доставки|Нет связи/);
   await preview(stage);
   await stage.expect("Исходная сессия подтвердила запись итога.", await send(stage));
   assert.deepEqual(await received("source"), first);
   assert.deepEqual(await received("decoy"), []);
   assert.deepEqual(await frozen("stage"), outbox);
-  console.log("PASS: новый ответ и перезапуск не подменяют снимок; потеря ACK после записи, повтор без дубля");
+  assert.deepEqual(await agentStarts("source"), []);
+  // Recreate a stale heartbeat after the sender stops, alongside an undelivered stage.
+  await stop(stage.child);
+  await writeFile(stageFile, JSON.stringify({ ...published, name: "Остаток доставки", at: Date.now() - 9_000 }));
+  widgetAt = source.mark();
+  await writeFile(staleFile, JSON.stringify({ ...published, stageId: staleId, name: "Истёкший тест", at: Date.now() - 9_000 }));
+  await source.expect("Истёкший тест", widgetAt);
+  const staleFrame = await widgetFrame(source);
+  assert.match(staleFrame, /Истёкший тест[^│]*Нет связи │/);
+  assert.doesNotMatch(staleFrame, /Остаток доставки/);
+  await rm(staleFile);
+  stage = await start("stage", ids.source);
+  console.log("PASS: новая приёмка, потеря ACK и повтор без дубля; записанный этап скрыт до ACK, после перезапуска и при перезаписи heartbeat; другой этап теряет связь");
 
   widgetAt = source.mark();
   const over = await start("long", ids.source, false, [{ ready: true }, { text: long }], { stageName: "Не выбранное имя", cliName: "Имя из CLI" });
@@ -323,9 +477,8 @@ try {
   await source.expect("Имя из CLI", widgetAt);
   await source.expect("Запуск", widgetAt);
   assert.doesNotMatch(decoy.text(0), /┌─ Этапы|Имя из CLI|Проверка доставки/);
-  await prompt(over, "Заверши этап");
+  at = await prompt(over, "Заверши этап");
   assert.equal((await accepted("long")).length, 1, "Oversized answer must be pinned");
-  at = await preview(over);
   await over.expect("Лимит 16 КиБ", at);
   at = over.mark(); over.send("\x1b[F"); await over.expect("│ OVERSIZE_END", at);
   assert.ok(!over.text(at).includes("Передать итог"));
@@ -335,10 +488,19 @@ try {
   assert.deepEqual(await received("source"), first);
   console.log("PASS: слишком большой итог виден до конца, не обрезается и не отправляется");
 
-  const short = await start("short", ids.source, false, [{ ready: true }, { text: "Прямой ACK" }]);
+  const short = await start("short", ids.source, false, [
+    { ready: true }, { text: "Прямой ACK" }, { text: "Обычный ответ после передачи" },
+    { text: question }, { ready: true }, { text: "НОВЫЙ ТЕКСТ ПОСЛЕ ПЕРЕДАЧИ" },
+  ]);
   assert.deepEqual(await names("short"), ["Этап"]);
-  await prompt(short, "Да");
-  await preview(short);
+  at = await prompt(short, "Да");
+  await short.expect("│ Прямой ACK", at);
+  await prompt(source, "\x1b[200~Прямой ACK\x1b[201~");
+  assert.deepEqual(await received("source"), first);
+  const pasted = (await records("source")).findLast((e) => e.message?.role === "user").message.content;
+  assert.equal(pasted[0]?.text, "Прямой ACK");
+  assert.match(await widgetFrame(source), /│ ● Этап +[^│]+ │/);
+  console.log("PASS: тот же текст, вставленный вручную, не скрывает этап");
   await short.expect("Исходная сессия подтвердила запись итога.", await send(short));
   const delivered = await received("source");
   assert.equal(delivered.length, 2);
@@ -349,12 +511,27 @@ try {
   assert.deepEqual(await received("decoy"), []);
   console.log("PASS: обычная передача получила ACK с первой попытки, оба терминала остаются открыты");
 
-  for (const [name, expected] of Object.entries({ source: 0, decoy: 0, stage: 6, short: 1, long: 1 })) {
+  await prompt(short, "Обсудим продолжение");
+  const beforeBlockedRetry = await records("short");
+  at = short.mark(); short.send("/stage-finish\r");
+  await short.expect("Сначала дождитесь вопроса", at);
+  assert.doesNotMatch(short.text(at), /┌─ Итог/);
+  assert.deepEqual(await records("short"), beforeBlockedRetry);
+  await prompt(short, "Новые проверки после передачи");
+  at = await prompt(short, "/stage-finish");
+  await short.expect("│ НОВЫЙ ТЕКСТ ПОСЛЕ ПЕРЕДАЧИ", at);
+  await short.expect("Уже закреплён другой исходящий текст", at);
+  assert.doesNotMatch(short.text(at), /Повторить отправку|Передать итог/);
+  short.send("\x1b");
+  await sleep(350);
+  assert.deepEqual(await received("source"), delivered);
+  assert.equal((await frozen("short"))[0].data.text, "Прямой ACK");
+  console.log("PASS: после отправки новая приёмка показывает новый текст, не предлагает отправить старый и не заменяет запись получателя");
+
+  for (const [name, expected] of Object.entries({ source: 1, decoy: 0, stage: 11, short: 4, long: 1 })) {
     assert.equal((await agentStarts(name)).length, expected, `Unexpected agent_start in ${name}`);
   }
   await stop(short.child);
-  const reopened = await start("short", ids.source, false, [{ text: "CRASH_FIXTURE", pause: true }], { stageName: "  " });
-  assert.deepEqual(await names("short"), ["Этап"]);
 
   at = source.mark(); source.send("/resume\r");
   await source.expect("Проверка доставки", at);
@@ -365,9 +542,9 @@ try {
   source.send("\x1b");
   console.log("PASS: явное имя, --name и «Этап» записаны в JSONL и видны вместо первого сообщения в /resume после перезапуска");
 
-  at = stage.mark(); widgetAt = source.mark(); stage.send("/name Моё имя этапа\r");
+  at = stage.mark(); stage.send("/name Моё имя этапа\r");
   await stage.expect("Session name set: Моё имя этапа", at);
-  await source.expect("Моё имя этапа", widgetAt);
+  assert.doesNotMatch(await widgetFrame(source), /Моё имя этапа/);
   await stop(stage.child);
   stage = await start("stage", ids.source, false, [], { stageName: "Не заменяет имя" });
   assert.deepEqual(await names("stage"), ["Проверка доставки", "Моё имя этапа"]);
@@ -409,9 +586,10 @@ try {
   await stop(stage.child);
   await stop(over.child);
   await assert.rejects(readFile(join(sourceActivity, `${ids.long}.json`)), { code: "ENOENT" });
+  const reopened = await start("long", ids.source, false, [{ text: "CRASH_FIXTURE", pause: true }]);
 
   await stop(source.child);
-  source = await start("source", undefined, false, [], { width: 28 });
+  source = await start("source", undefined, false, [], { width: 16 });
   // Check a single initial frame, with the editor prefilled without prompting.
   const narrow = source.text(0).split(/\x1b\]8;;\x07|\r?\n/);
   const top = narrow.findIndex((line) => line.includes("┌─ Этапы"));
@@ -421,9 +599,10 @@ try {
   assert.ok(narrow.slice(bottom + 1, bottom + 5).some((line) => line.includes("EDITOR_MARKER")),
     "Editor marker immediately below the widget");
   const box = narrow.slice(top, bottom + 1).map((line) => line.match(/[┌│└].*[┐│┘]/u)?.[0]);
-  assert.ok(box.every((line) => line && Array.from(line).length <= 28), "Widget lines fit the test terminal");
-  assert.ok(box.some((line) => line?.includes("Этап") && line.includes("Итог готов")));
-  console.log("PASS: исходная сессия перезапущена; острые углы, рамка и статус над редактором на 28 колонках");
+  assert.ok(box.every((line) => line && Array.from(line).length === 16), "Widget lines fit the test terminal");
+  assert.ok(box.some((line) => line?.includes("● Имя из CLI │")));
+  assert.ok(box.some((line) => line?.includes("Итог готов") && !line.includes("●")));
+  console.log("PASS: отступ справа на нормальной ширине; имя и статус на разных строках в ровной рамке на 16 колонках");
 
   widgetAt = source.mark();
   reopened.send("Проверка аварийного выхода\r");
@@ -438,6 +617,9 @@ try {
   assert.doesNotMatch(source.text(widgetAt), /В работе|CRASH_FIXTURE/);
   console.log("PASS: аварийно закрытый этап потерял активный статус по тайм-ауту");
 
+  await stop(source.child);
+  source = await start("source", undefined, false, [], { width: 28 });
+  await source.expect("Нет связи");
   widgetAt = source.mark(); source.send("/resume\r");
   await source.expect("DECOY_FIRST_MESSAGE", widgetAt);
   source.send("DECOY_FIRST_MESSAGE");
@@ -445,23 +627,22 @@ try {
   widgetAt = source.mark(); source.send("\r");
   await source.expect("Resumed session", widgetAt);
   const switched = source.mark(); source.send("/stage-id\r");
-  await source.expect(ids.decoy.slice(0, 12), switched);
+  await source.expect(ids.decoy.slice(0, 8), switched);
   await sleep(1250);
   const afterResume = source.text(widgetAt).split("Resumed session").at(-1);
   assert.ok(!/┌─ Этапы|Нет связи|Итог готов/.test(afterResume), "Switched source does not repaint its old widget");
-  assert.deepEqual(await agentStarts("source"), []);
+  assert.equal((await agentStarts("source")).length, 1);
   assert.deepEqual(await agentStarts("decoy"), []);
-  assert.equal((await agentStarts("short")).length, 2);
+  assert.equal((await agentStarts("long")).length, 2);
   console.log("PASS: смена сессий сняла виджет и публикацию; обновления не вызвали agent_start у получателя или соседа");
 
   await stop(source.child);
   source = await start("source", undefined, false, [], { noIntercom: true });
   widgetAt = source.mark();
-  stage = await start("stage", ids.source, false, [], { noIntercom: true });
-  await source.expect("Моё имя этапа", widgetAt);
-  await source.expect("Итог готов", widgetAt);
-  assert.deepEqual(await agentStarts("source"), []);
-  assert.equal((await agentStarts("stage")).length, 6);
+  await start("long", ids.source, false, [], { noIntercom: true });
+  await source.expect("Имя из CLI", widgetAt);
+  assert.equal((await agentStarts("source")).length, 1);
+  assert.equal((await agentStarts("stage")).length, 11);
   console.log("PASS: прогресс между отдельно открытыми Pi работает без загрузки Intercom");
 
   assert.ok([...scripts.values()].every((responses) => !responses.length));

@@ -1,10 +1,16 @@
 import { copyToClipboard, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isKeyRelease, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { type Component, type TUI, isKeyRelease, matchesKey, replaceControlCharacters, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 
-export function preview(ctx: ExtensionContext, text: string, target: string, sendLabel: string, canSend: boolean, signal: AbortSignal, copyText = copyToClipboard) {
+// Pi 1.9.0 has this method on its renderers, but not on the public widget TUI type.
+function canReadFocus(tui: TUI): tui is TUI & { getFocusedComponent(): Component | null } {
+  return "getFocusedComponent" in tui && typeof tui.getFocusedComponent === "function";
+}
+
+export function preview(ctx: ExtensionContext, text: string, target: string, sendLabel: string, blockedReason: string | undefined, signal: AbortSignal, copyText = copyToClipboard) {
   // Render the literal source, not a Markdown projection that could hide parts of it.
   const lines = text.split(/\r?\n/).map((line) => replaceControlCharacters(line.replaceAll("\t", "    ")));
   const widget = "pi-stage-preview";
+  const canSend = !blockedReason;
   if (signal.aborted) return Promise.resolve(false);
   return new Promise<boolean>((resolve) => {
     ctx.ui.setWidget(widget, (tui, theme) => {
@@ -52,7 +58,7 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
         return { consume: true };
       });
       signal.addEventListener("abort", abort, { once: true });
-      const previousFocus = tui.getFocusedComponent();
+      const previousFocus = canReadFocus(tui) ? tui.getFocusedComponent() : undefined;
       const component = {
         capturesViewportInput: true,
         render(width: number) {
@@ -78,20 +84,23 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
             row(theme.fg("dim", `PgUp/PgDn: ${offset + 1}–${Math.min(offset + page, wrapped.length)} / ${wrapped.length}`)),
             border(`├${"─".repeat(width - 2)}┤`),
             ...actions.map((action, i) => row(selected === i ? theme.fg("accent", `› ${action}`) : `  ${action}`)),
-            row(theme.fg(!canSend ? "warning" : "dim", copyStatus || (!canSend ? "Лимит 16 КиБ" : "↑↓ выбор · Enter · Esc"))),
+            row(theme.fg(!canSend ? "warning" : "dim", copyStatus || blockedReason || "↑↓ выбор · Enter · Esc")),
             border(`└${"─".repeat(width - 2)}┘`),
           ];
         },
         invalidate() { widthCache = 0; },
         dispose() {
           disposed = true;
-          if (tui.getFocusedComponent() === component) tui.setFocus(previousFocus);
+          if (previousFocus !== undefined && canReadFocus(tui) && tui.getFocusedComponent() === component) {
+            tui.setFocus(previousFocus);
+          }
           unsubscribe();
           signal.removeEventListener("abort", abort);
           resolve(false);
         },
       };
-      tui.setFocus(component);
+      // Without a restorable focus target, only use the raw terminal input listener.
+      if (previousFocus !== undefined) tui.setFocus(component);
       return component;
     });
   });

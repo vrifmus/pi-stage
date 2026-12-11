@@ -22,8 +22,9 @@ const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl");
 const stagePackage = fileURLToPath(new URL(".", import.meta.url));
 const sourceId = randomUUID(), decoyId = randomUUID();
 const title = 'Этап & $(fixture) "тест"';
-const task = '@literal.md\n--resume\nТолько синтетическое задание & $(fixture) "тест". Покажи проверки, спроси о приёмке, после неё вызови stage_ready и выдай отдельный итог. /stage-finish вводит пользователь.';
+const task = '@literal.md\n--resume\nТолько синтетическое задание & $(fixture) "тест". Покажи проверки, спроси о приёмке, после неё вызови stage_ready и выдай отдельный итог. Передачу пользователь выбирает отдельно.';
 const resultText = "Полный синтетический итог из настоящей панели.";
+const question = "Можно завершить этап?";
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PI_|OPENAI_|ANTHROPIC_|ZELLIJ|TERM_PROGRAM|MSYSTEM|NODE_)/.test(k)));
 Object.assign(env, { ZELLIJ_CONFIG_DIR: root, ZELLIJ_CONFIG_FILE: config, PI_CODING_AGENT_DIR: agent,
   PI_INTERCOM_SCOPE_ID: session, PI_STAGE_TEST_DROP_FIRST_ACK: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" });
@@ -59,9 +60,10 @@ const server = createServer(async (req, res) => {
   const hasToolResult = messages.at(-1)?.role === "tool";
   let tool;
   if (!hasToolResult && input?.includes('LAUNCH_FIXTURE')) tool = ['stage_open', { name: title, task }];
-  else if (!hasToolResult && input?.includes('Заверши этап')) tool = ['stage_ready', {}];
+  const approved = /Заверши этап|\/stage-finish/.test(input);
+  if (!tool && !hasToolResult && approved) tool = ['stage_ready', {}];
   const delta = tool ? { role: "assistant", tool_calls: [{ index: 0, id: `test_${++step}`, type: "function", function: { name: tool[0], arguments: JSON.stringify(tool[1]) } }] }
-    : { role: "assistant", content: input?.includes("Заверши этап") ? resultText : "FIXTURE_READY" };
+    : { role: "assistant", content: approved ? resultText : /ASK_APPROVAL|MANUAL_LINK_FIXTURE/.test(input) ? `FIXTURE_READY\n${question}` : "FIXTURE_READY" };
   const sse = (delta, finish_reason) => `data: ${JSON.stringify({ id: "chatcmpl-fixture", object: "chat.completion.chunk", created: 1,
     model: "local-fixture", choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
   res.writeHead(200, { "content-type": "text/event-stream" }).end(sse(delta, null) + sse({}, tool ? "tool_calls" : "stop") + "data: [DONE]\n\n");
@@ -139,10 +141,24 @@ except EOFError:
   assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
   console.log("PASS: отмена размещения в нативном Zellij — новых панелей и сессий нет");
 
+  await enter(parent, "LAUNCH_FIXTURE_CANCEL_INPUT");
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await keys(parent, 13);
+  await visible(parent, "Открыть в фоне");
+  await keys(parent, 27);
+  await until("Второй выбор не отменён", async () => (await records(source)).filter(
+    (entry) => entry.message?.toolName === "stage_open" && entry.message.details?.status === "cancelled").length === 2);
+  assert.deepEqual(await paneIdentities(), before, "Cancelling the input choice changed the panes");
+  assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
+  console.log("PASS: отмена выбора перевода ввода — новых панелей и сессий нет");
+
   await enter(parent, "LAUNCH_FIXTURE_OPEN");
   await visible(parent, "Как открыть чат этапа в Zellij?");
   // Auto, Stack, Right split, Lower split, Tab.
   for (let i = 0; i < (ptyPackages ? 4 : 3); i++) await keys(parent, 27, 91, 66);
+  await keys(parent, 13);
+  await visible(parent, "Открыть и перейти");
+  if (ptyPackages) await keys(parent, 27, 91, 66); // Background tab; headless split requests focus without a client.
   await keys(parent, 13);
   const stageFile = await until("Pi не записал новую историю этапа", async () => {
     const file = (await readdir(root)).find((f) => f.endsWith(".jsonl") && !["source.jsonl", "decoy.jsonl"].includes(f));
@@ -166,22 +182,26 @@ except EOFError:
   assert.ok(![parent, extra, manual].includes(child));
   await visible(child, "FIXTURE_READY");
   await enter(child, '/stage-finish');
-  await visible(child, 'Сначала подтвердите завершение');
+  await visible(child, 'Сначала дождитесь вопроса');
   assert.ok(!(await screen(child)).includes('┌─ Итог'));
-  await enter(child, "Заверши этап");
-  await until("Не сохранена приёмка", async () => (await records(stageFile)).some((e) => e.customType === "pi-stage/accepted-v1"));
-  assert.ok(!(await screen(child)).includes('┌─ Итог'), 'Acceptance opened the preview automatically');
+  await enter(child, "ASK_APPROVAL");
+  await visible(child, question);
   await enter(child, "/stage-finish");
-  await visible(child, "┌─ Итог");
+  await until("Не сохранена приёмка", async () => (await records(stageFile)).some((e) => e.customType === "pi-stage/accepted-v1"));
+  await visible(child, "│ Полный синтетический итог");
   await keys(child, 27);
   assert.equal((await results()).length, 0);
   console.log(`PASS: новая интерактивная панель (${ptyPackages ? "вкладка" : "сплит снизу"}), отдельное имя и задание без истории; Esc без передачи`);
 
   async function send() { await enter(child, "/stage-finish"); await visible(child, "┌─ Итог"); await keys(child, 9); await keys(child, 13); }
   const callsBeforeSend = fixtureRequests.length;
+  await visible(parent, "┌─ Этапы");
   await send();
   const [delivered] = await until("Основной Pi не записал результат", async () => { const entries = await results(); if (entries.length) return entries; });
   assert.equal(delivered.content, resultText);
+  const heartbeat = join(agent, "pi-stage-activity-v1", sourceId, `${delivered.details.stageId}.json`);
+  await until("После записи итога виджет не исчез", async () => !(await screen(parent)).includes("┌─ Этапы"));
+  assert.equal(JSON.parse(await readFile(heartbeat, "utf8")).stageId, delivered.details.stageId);
   await writeFile(join(root, "foreign.json"), JSON.stringify(delivered.details));
   await enter(manual, "/fixture-foreign-ack");
   await visible(manual, "FOREIGN_SENT");
@@ -207,15 +227,15 @@ await import(pathToFileURL(process.argv[1]).href);`);
   const linked = await action("new-pane", "--tab-id", "0", "--direction", "down", "--cwd", root,
     "--", process.execPath, manualEntry, ...cliArgs, "--session-id", independentId, "MANUAL_LINK_FIXTURE");
   assert.match(linked, /^terminal_\d+$/);
-  await visible(linked, "FIXTURE_READY");
+  await visible(linked, question);
   const manualFile = await until("Не создана связанная ручная сессия", async () => {
     const file = (await readdir(root)).find((f) => f.endsWith(`${independentId}.jsonl`));
     if (file) return join(root, file);
   });
   await enter(linked, "Заверши этап");
   await until("Нет приёмки ручного этапа", async () => (await records(manualFile)).some((e) => e.customType === "pi-stage/accepted-v1"));
-  await enter(linked, "/stage-finish");
-  await visible(linked, "┌─ Итог");
+  await visible(linked, "│ Полный синтетический итог");
+  assert.equal((await results()).length, 1);
   await keys(linked, 9); await keys(linked, 13);
   await visible(linked, "подтвердила запись");
   assert.equal((await results()).length, 2);

@@ -56,36 +56,43 @@ function readActivity(path: string, sourceId: string, stageId: string, now: numb
   }
 }
 
-function render(rows: Row[], extra: number, width: number, theme: Theme): string[] {
+export function render(rows: Row[], extra: number, width: number, theme: Theme): string[] {
   if (width < 4) return [];
   const inner = width - 2;
+  const dot = "●";
+  const inset = inner >= visibleWidth(dot) + 3 ? " " : "";
   const border = (s: string) => theme.fg("border", s);
   const title = truncateToWidth("─ Этапы ", inner, "");
-  const line = (s: string, color: "dim" | "warning" | "accent" | "success" = "dim") => {
-    const text = truncateToWidth(s, inner);
-    return border("│") + theme.fg(color, text) + " ".repeat(inner - visibleWidth(text)) + border("│");
-  };
+  const line = (s: string) => border("│") + s + " ".repeat(inner - visibleWidth(s)) + border("│");
   return [
     border("┌" + title + "─".repeat(inner - visibleWidth(title)) + "┐"),
     ...rows.flatMap(({ name, phase }) => {
       const status = labels[phase];
       const color = phase === "stale" ? "warning" : phase === "ready" ? "success" :
         phase === "working" || phase === "tool" ? "accent" : "dim";
-      const available = inner - visibleWidth(status) - 3;
-      if (available < 3) return [line(name), line(status, color)];
+      const prefix = inset + theme.fg(color, dot) + " ";
+      const nameWidth = inner - visibleWidth(prefix);
+      const gap = 2;
+      const available = nameWidth - visibleWidth(status) - gap - 1;
+      if (available < 3) {
+        const left = truncateToWidth(name, nameWidth > 1 ? nameWidth - 1 : nameWidth);
+        return [line(prefix + theme.fg("text", left)), line(theme.fg(color, truncateToWidth(status, inner)))];
+      }
       const left = truncateToWidth(name, available);
-      return [line(" " + left + " ".repeat(available - visibleWidth(left) + 2) + status, color)];
+      return [line(prefix + theme.fg("text", left) + " ".repeat(available - visibleWidth(left) + gap) + theme.fg(color, status))];
     }),
-    ...(extra ? [line(` +${extra}`)] : []),
+    ...(extra ? [line(theme.fg("dim", truncateToWidth(` +${extra}`, inner)))] : []),
     border("└" + "─".repeat(inner) + "┘"),
   ];
 }
 
 export function installProgress(
   pi: ExtensionAPI, target: string, isId: (value: unknown) => value is string,
-  isBound: (id: string) => boolean, hasResult: (ctx: ExtensionContext) => boolean,
+  isBound: (id: string) => boolean, recordedStages: (ctx: ExtensionContext, sourceId: string) => Set<string>,
+  hasResult: (ctx: ExtensionContext) => boolean,
 ) {
   let stop: (() => void) | undefined;
+  let markRecorded: ((sourceId: string, stageId: string) => void) | undefined;
   let setPhase: ((phase: Phase) => void) | undefined;
   let refreshName: (() => void) | undefined;
   let toolCount = 0;
@@ -130,6 +137,7 @@ export function installProgress(
     }
 
     const dir = join(base, id);
+    const completed = recordedStages(ctx, id);
     let previous = "";
     const poll = () => {
       const rows: Row[] = [];
@@ -138,7 +146,7 @@ export function installProgress(
         for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
           if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
           const stageId = entry.name.slice(0, -5);
-          if (!isId(stageId) || stageId === id) continue;
+          if (!isId(stageId) || stageId === id || completed.has(stageId)) continue;
           const row = readActivity(join(dir, entry.name), id, stageId, now);
           if (row) rows.push(row);
         }
@@ -158,8 +166,14 @@ export function installProgress(
     };
     poll();
     const timer = setInterval(poll, pollMs).unref();
+    markRecorded = (sourceId, stageId) => {
+      if (sourceId !== id || completed.has(stageId)) return;
+      completed.add(stageId);
+      poll();
+    };
     stop = () => {
       clearInterval(timer);
+      markRecorded = undefined;
       if (previous) ctx.ui.setWidget(key, undefined);
     };
   });
@@ -180,4 +194,6 @@ export function installProgress(
     stop?.();
     stop = undefined;
   });
+
+  return (sourceId: string, stageId: string) => markRecorded?.(sourceId, stageId);
 }
