@@ -12,8 +12,6 @@ const staleMs = 8_000;
 const expireMs = 30_000;
 const maxBytes = 1024;
 const maxRows = 5;
-const launchKey = Symbol.for("inlay/pi-stage/progress/launch-session");
-const processBinding = globalThis as typeof globalThis & { [launchKey]?: string };
 
 const labels = {
   starting: "Запуск",
@@ -85,23 +83,19 @@ function render(rows: Row[], extra: number, width: number, theme: Theme): string
 
 export function installProgress(
   pi: ExtensionAPI, target: string, isId: (value: unknown) => value is string,
-  hasResult: (ctx: ExtensionContext) => boolean,
+  isBound: (id: string) => boolean, hasResult: (ctx: ExtensionContext) => boolean,
 ) {
   let stop: (() => void) | undefined;
   let setPhase: ((phase: Phase) => void) | undefined;
   let refreshName: (() => void) | undefined;
   let toolCount = 0;
 
-  pi.on("session_start", (event, ctx) => {
+  pi.on("session_start", (_event, ctx) => {
     stop?.();
     const id = ctx.sessionManager.getSessionId();
-    if (ctx.mode !== "tui" || !isId(id)) return;
+    if (ctx.mode !== "tui" || !isId(id) || !isBound(id)) return;
     const base = join(getAgentDir(), "pi-stage-activity-v1");
     if (target) {
-      if (!isId(target) || target === id) return;
-      if (event.reason === "startup") processBinding[launchKey] = id;
-      // The launch link must not follow /new, /resume or /fork into another session.
-      if (processBinding[launchKey] !== id) return;
       const file = join(base, target, `${id}.json`);
       const temp = `${file}.${process.pid}.tmp`;
       const idlePhase = (): Phase => hasResult(ctx) ? "ready" : "waiting";

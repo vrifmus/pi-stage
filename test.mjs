@@ -388,9 +388,24 @@ try {
   assert.deepEqual(await names("source"), []);
   console.log("PASS: /name сохраняется при повторном запуске и виден в /resume; родитель-получатель и посторонняя сессия не переименованы");
 
-  // Switching away must remove the stage's activity rather than retargeting the new session.
+  // Switching away must detach both the progress widget and the handoff commands.
   await assert.rejects(readFile(stageFile), { code: "ENOENT" });
   await assert.rejects(readFile(join(sourceActivity, `${ids.decoy}.json`)), { code: "ENOENT" });
+  at = stage.mark(); stage.send("/stage-finish\r");
+  await stage.expect("откройте интерактивную сессию этапа", at);
+  assert.deepEqual(await accepted("decoy"), []);
+  assert.deepEqual(await frozen("decoy"), []);
+  assert.deepEqual(await received("source"), delivered);
+  at = stage.mark(); stage.send("/resume\r");
+  await stage.expect("Моё имя этапа", at);
+  stage.send("Моё имя этапа");
+  await sleep(250);
+  at = stage.mark(); stage.send("\r");
+  await stage.expect("Resumed session", at);
+  at = await preview(stage);
+  await stage.expect("│ PREVIEW_START", at);
+  stage.send("\x1b");
+  console.log("PASS: /resume не переносит передачу в другой чат; исходный этап сохраняет согласованный итог");
   await stop(stage.child);
   await stop(over.child);
   await assert.rejects(readFile(join(sourceActivity, `${ids.long}.json`)), { code: "ENOENT" });

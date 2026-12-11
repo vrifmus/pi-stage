@@ -13,6 +13,8 @@ const messageType = "pi-stage/result-v1";
 const frozenType = "pi-stage/confirmed-v1";
 const acceptedType = "pi-stage/accepted-v1";
 const readyTool = "stage_ready";
+const launchKey = Symbol.for("inlay/pi-stage/launch-session");
+const processBinding = globalThis as typeof globalThis & { [launchKey]?: string };
 const approvalHint = "Сначала подтвердите завершение в чате («Заверши этап»), затем дождитесь отдельного итога.";
 const ackTimeoutMs = 5000;
 const payloadLimit = 16 * 1024;
@@ -92,6 +94,7 @@ function acceptedText(ctx: ExtensionContext, s: Session, entry: SessionEntry): s
 
 export default function (pi: ExtensionAPI) {
   const target = process.env.PI_STAGE_SOURCE_ID?.trim() || "";
+  const isBound = (id: string) => !target || processBinding[launchKey] === id;
   let active: Session | undefined;
 
   function receive(s: Session, event: Extract<IntercomExtensionEvent, { type: "message" }>) {
@@ -126,12 +129,15 @@ export default function (pi: ExtensionAPI) {
       ctx.ui.notify("pi-stage: требуется корректный ID другой исходной сессии Pi.", "error");
       return;
     }
-    // Only name the stage opened at launch, never sessions reached via /resume.
-    // Preserve native names (including --name) and deliberate clears.
-    if (target && event.reason === "startup" &&
-        !ctx.sessionManager.getEntries().some((entry) => entry.type === "session_info")) {
-      pi.setSessionName(process.env.PI_STAGE_NAME?.trim() || "Этап");
+    if (target && event.reason === "startup") {
+      processBinding[launchKey] = id;
+      // Preserve native names (including --name) and deliberate clears.
+      if (!ctx.sessionManager.getEntries().some((entry) => entry.type === "session_info")) {
+        pi.setSessionName(process.env.PI_STAGE_NAME?.trim() || "Этап");
+      }
     }
+    // Keep the link across reloads, but never attach it to a different chat.
+    if (!isBound(id)) return;
     const s: Session = {
       ctx, id, target, sending: false, lifetime: new AbortController(),
       dropAck: process.env.PI_STAGE_TEST_DROP_FIRST_ACK === "1",
@@ -276,7 +282,7 @@ export default function (pi: ExtensionAPI) {
     },
   });
 
-  installProgress(pi, target, isId, (ctx) => {
+  installProgress(pi, target, isId, isBound, (ctx) => {
     const entry = custom(ctx, acceptedType);
     const data = entry?.type === "custom" ? entry.data as Partial<Acceptance> | undefined : undefined;
     return data?.stageId === ctx.sessionManager.getSessionId() && data.sourceId === target;
