@@ -159,19 +159,14 @@ except EOFError:
   assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
   console.log("PASS: отмена выбора перевода ввода — новых панелей и сессий нет");
 
-  const planChoice = "Принять план и открыть отдельный чат";
+  const planChoice = "Открыть отдельный чат";
   async function showPlan(marker) {
     await enter(parent, marker);
-    await visible(parent, "Границы: без рабочих чатов");
-    const displayed = await screen(parent);
-    assert.match(displayed, /^Цель: только синтетическое задание/m);
-    assert.match(displayed, /Границы: без рабочих чатов/);
-    assert.match(displayed, /Проверки: покажи результат/);
-    for (let i = 0; i < 10 && !(await screen(parent)).includes(planChoice); i++) {
-      await keys(parent, 27, 91, 54, 126); // PgDn.
-      await sleep(100);
-    }
+    await visible(parent, "┌─ План этапа");
     await visible(parent, planChoice);
+    await keys(parent, 27, 91, 70); // End.
+    await visible(parent, "│ Границы: без рабочих чатов");
+    await visible(parent, "│ Проверки: покажи результат");
   }
   async function pickPlan(count) {
     for (let i = 0; i < count; i++) await keys(parent, 27, 91, 66);
@@ -180,21 +175,43 @@ except EOFError:
   async function checkPlan(statuses) {
     await until("Вызов stage_plan не закончен", async () => {
       const entries = await records(source);
-      if (entries.at(-1)?.message?.role !== "assistant" || entries.at(-1)?.message?.stopReason !== "stop") return false;
       const results = entries.filter((entry) => entry.message?.toolName === "stage_plan");
       if (results.length !== statuses.length) return false;
       assert.deepEqual(results.map((entry) => entry.message.details?.status), statuses);
+      if (statuses.at(-1) === "here") return entries.at(-1)?.message?.stopReason === "stop";
+      assert.equal(entries.at(-1)?.id, results.at(-1).id, "Silent cancellation must not generate a reply");
+      assert.deepEqual(results.at(-1).message.content, []);
       return true;
     });
     assert.deepEqual(await paneIdentities(), before);
     assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
   }
   await showPlan("PLAN_FIXTURE_ESCAPE");
+  const beforeEscape = fixtureRequests.length;
   await keys(parent, 27);
   await checkPlan(["cancelled"]);
+  await until("Предпросмотр не закрылся", async () => !(await screen(parent)).includes("┌─ План этапа"));
+  assert.equal(fixtureRequests.length, beforeEscape);
+  const beforeReopen = await records(source);
+  await showPlan("/stage-start");
+  assert.doesNotMatch(await screen(parent), /Предыдущий план/);
+  await pickPlan(2);
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await keys(parent, 27);
+  await until("Выбор размещения не закрылся", async () => !(await screen(parent)).includes("Как открыть чат этапа в Zellij?"));
+  assert.deepEqual(await records(source), beforeReopen);
+  assert.equal(fixtureRequests.length, beforeEscape);
+  await enter(parent, "DRAFT_FEEDBACK");
+  await until("Не закончился ответ на обсуждение", async () => (await records(source)).at(-1)?.message?.stopReason === "stop");
+  await showPlan("/stage-start");
+  await visible(parent, "Предыдущий план");
+  await keys(parent, 27);
+  await until("Предпросмотр не закрылся", async () => !(await screen(parent)).includes("┌─ План этапа"));
   await showPlan("PLAN_FIXTURE_DECLINE");
+  assert.doesNotMatch(await screen(parent), /Предыдущий план/);
   await pickPlan(0);
   await checkPlan(["cancelled", "declined"]);
+  await visible(parent, "/stage-start снова откроет план");
   await showPlan("PLAN_FIXTURE_HERE");
   await pickPlan(1);
   await checkPlan(["cancelled", "declined", "here"]);

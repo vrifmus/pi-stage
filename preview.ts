@@ -6,27 +6,36 @@ function canReadFocus(tui: TUI): tui is TUI & { getFocusedComponent(): Component
   return "getFocusedComponent" in tui && typeof tui.getFocusedComponent === "function";
 }
 
-export function preview(ctx: ExtensionContext, text: string, target: string, sendLabel: string, blockedReason: string | undefined, signal: AbortSignal, copyText = copyToClipboard) {
+type PreviewOptions<T extends string> = {
+  title: string;
+  text: string;
+  notes?: string[];
+  warning?: string;
+  actions: { value: T; label: string }[];
+  copyText?: (text: string) => Promise<void>;
+};
+
+export function showPreview<T extends string>(ctx: ExtensionContext, options: PreviewOptions<T>, signal?: AbortSignal) {
+  const { title, text, notes = [], warning, copyText } = options;
   // Render the literal source, not a Markdown projection that could hide parts of it.
   const lines = text.split(/\r?\n/).map((line) => replaceControlCharacters(line.replaceAll("\t", "    ")));
   const widget = "pi-stage-preview";
-  const canSend = !blockedReason;
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise<boolean>((resolve) => {
+  if (signal?.aborted) return Promise.resolve(undefined);
+  return new Promise<T | undefined>((resolve) => {
     ctx.ui.setWidget(widget, (tui, theme) => {
       let offset = 0, last = 0, page = 1, selected = 0, widthCache = 0;
-      let wrapped: string[] = [];
+      let wrapped: string[] = [], contextLines: string[] = [], actionLines: string[][] = [];
       let shown = false, disposed = false;
       let copyStatus = "";
-      const actions = ["Вернуться к этапу", ...(canSend ? [sendLabel] : []), "Скопировать итог"];
-      const abort = () => done(false);
-      function done(send: boolean) {
+      const actions = [...options.actions, ...(copyText ? [{ label: "Скопировать итог", value: undefined }] : [])];
+      const abort = () => done();
+      function done(choice?: T) {
         if (disposed) return;
-        resolve(send);
+        resolve(choice);
         ctx.ui.setWidget(widget, undefined);
       }
       async function copy() {
-        if (copyStatus === "Копирую…") return;
+        if (!copyText || copyStatus === "Копирую…") return;
         copyStatus = "Копирую…";
         tui.requestRender();
         try {
@@ -40,11 +49,12 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
       const unsubscribe = ctx.ui.onTerminalInput((data) => {
         if (isKeyRelease(data)) return { consume: true };
         const key = (name: Parameters<typeof matchesKey>[1]) => matchesKey(data, name);
-        if (key("escape") || key("ctrl+c")) done(false);
+        if (key("escape") || key("ctrl+c")) done();
         else if (shown) {
           if (key("enter")) {
-            if (actions[selected] === "Скопировать итог") void copy();
-            else done(canSend && selected === 1);
+            const { value } = actions[selected];
+            if (value === undefined) void copy();
+            else done(value);
           } else if (key("up") || key("shift+tab")) selected = Math.max(0, selected - 1);
           else if (key("down") || key("tab")) selected = Math.min(actions.length - 1, selected + 1);
           else if (key("pageUp")) offset -= page;
@@ -57,7 +67,7 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
         // Keep the editor visible, but do not edit or submit its draft during preview.
         return { consume: true };
       });
-      signal.addEventListener("abort", abort, { once: true });
+      signal?.addEventListener("abort", abort, { once: true });
       const previousFocus = canReadFocus(tui) ? tui.getFocusedComponent() : undefined;
       const component = {
         capturesViewportInput: true,
@@ -67,9 +77,14 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
           const inner = width - 4;
           if (widthCache !== width) {
             wrapped = lines.flatMap((line) => wrapTextWithAnsi(line, inner));
+            contextLines = notes.flatMap((line) => wrapTextWithAnsi(line, inner));
+            actionLines = actions.map(({ label }) => wrapTextWithAnsi(label, inner - 2));
             widthCache = width;
           }
-          page = Math.max(1, Math.floor(tui.terminal.rows * 0.6) - 8);
+          const chrome = 5 + contextLines.length + actionLines.reduce((sum, lines) => sum + lines.length, 0);
+          shown = chrome + 1 <= tui.terminal.rows - 3;
+          if (!shown) return [truncateToWidth("Увеличьте окно · Esc", width)];
+          page = Math.max(1, Math.floor(tui.terminal.rows * 0.6) + 1 - chrome);
           last = Math.max(0, wrapped.length - page);
           offset = Math.min(offset, last);
           const border = (s: string) => theme.fg("borderAccent", s);
@@ -78,13 +93,16 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
             return `${border("│")} ${clipped}${" ".repeat(inner - visibleWidth(clipped))} ${border("│")}`;
           };
           return [
-            border(`┌─ Итог ${"─".repeat(width - 9)}┐`),
+            border(`┌─ ${title} ${"─".repeat(width - visibleWidth(title) - 5)}┐`),
             ...wrapped.slice(offset, offset + page).map(row),
-            row(theme.fg("dim", `Получатель: ${target}`)),
+            ...contextLines.map((line) => row(theme.fg("dim", line))),
             row(theme.fg("dim", `PgUp/PgDn: ${offset + 1}–${Math.min(offset + page, wrapped.length)} / ${wrapped.length}`)),
             border(`├${"─".repeat(width - 2)}┤`),
-            ...actions.map((action, i) => row(selected === i ? theme.fg("accent", `› ${action}`) : `  ${action}`)),
-            row(theme.fg(!canSend ? "warning" : "dim", copyStatus || blockedReason || "↑↓ выбор · Enter · Esc")),
+            ...actionLines.flatMap((lines, i) => lines.map((line, j) => {
+              const selectedLine = `${selected === i && j === 0 ? "› " : "  "}${line}`;
+              return row(selected === i ? theme.fg("accent", selectedLine) : selectedLine);
+            })),
+            row(theme.fg(warning ? "warning" : "dim", copyStatus || warning || "↑↓ выбор · Enter · Esc")),
             border(`└${"─".repeat(width - 2)}┘`),
           ];
         },
@@ -95,8 +113,8 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
             tui.setFocus(previousFocus);
           }
           unsubscribe();
-          signal.removeEventListener("abort", abort);
-          resolve(false);
+          signal?.removeEventListener("abort", abort);
+          resolve(undefined);
         },
       };
       // Without a restorable focus target, only use the raw terminal input listener.
@@ -104,4 +122,14 @@ export function preview(ctx: ExtensionContext, text: string, target: string, sen
       return component;
     });
   });
+}
+
+export async function preview(ctx: ExtensionContext, text: string, target: string, sendLabel: string, blockedReason: string | undefined, signal: AbortSignal, copyText = copyToClipboard) {
+  return await showPreview(ctx, {
+    title: "Итог", text, notes: [`Получатель: ${target}`], warning: blockedReason, copyText,
+    actions: [
+      { value: "back", label: "Вернуться к этапу" },
+      ...(!blockedReason ? [{ value: "send", label: sendLabel }] : []),
+    ],
+  }, signal) === "send";
 }

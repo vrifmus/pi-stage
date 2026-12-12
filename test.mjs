@@ -140,10 +140,13 @@ async function checkPreviewFocus(preview) {
 
 async function checkStagePlan(installPlan, installLauncher) {
   const request = { name: "Fixture", task: "Цель: fixture\nГраницы: нет правок\nПроверки: fixture" };
-  const tools = new Map(), commands = [];
+  const tools = new Map(), slash = new Map(), events = new Map(), commands = [], sent = [], notices = [];
   let valid = true, linked = true, paneExists = true;
   const pi = {
     registerTool: (tool) => tools.set(tool.name, tool),
+    registerCommand: (name, command) => slash.set(name, command),
+    sendUserMessage: (text) => sent.push(text),
+    on: (name, handler) => events.set(name, handler),
     exec: async (name, args) => {
       commands.push([name, ...args]);
       assert.equal(args[3], "list-panes", "Only a read-only probe is allowed in this fixture");
@@ -152,31 +155,43 @@ async function checkStagePlan(installPlan, installLauncher) {
   };
   installPlan(pi, installLauncher(pi, () => valid, () => linked));
   const tool = tools.get("stage_plan");
-  let displayed = [], input = ["tui.select.down", "tui.select.confirm"], rows = 30;
-  const ctx = { mode: "tui", hasUI: true, ui: {
-    custom: async (factory) => {
-      let choice;
-      const component = factory({ terminal: { rows }, requestRender() {} }, { fg: (_color, text) => text },
-        { matches: (key, action) => key === action }, (value) => { choice = value; });
-      displayed = component.render(90);
-      try { for (const key of input) component.handleInput(key); }
-      finally { component.dispose(); }
-      return choice;
+  let displayed = [], firstFrame = [], input = ["\t", "\r"], rows = 30, widget, listener;
+  let branch = [{ type: "message", id: "first", message: { role: "user" } }];
+  const ctx = { mode: "tui", hasUI: true, isIdle: () => true, sessionManager: { getBranch: () => branch }, ui: {
+    setWidget(_key, factory) {
+      widget?.dispose();
+      widget = factory?.({ terminal: { rows }, requestRender() {} }, { fg: (_color, text) => text });
+      if (!widget) return;
+      firstFrame = displayed = widget.render(90);
+      queueMicrotask(() => {
+        for (const key of input) {
+          listener(key);
+          if (widget) displayed = widget.render(90);
+        }
+      });
     },
+    onTerminalInput(fn) { listener = fn; return () => { listener = undefined; }; },
+    notify: (message) => notices.push(message),
     select: () => assert.fail("Placement should not be requested"),
   } };
+  const start = () => slash.get("stage-start").handler("", ctx);
   const run = async (expected, context = ctx, params = request, signal = undefined) => {
     const result = await tool.execute("fixture", params, signal, undefined, context);
     assert.deepEqual(result.details, { status: expected });
     assert.deepEqual(result.structuredContent, result.details);
-    return result.content[0].text;
+    if (expected === "cancelled" || expected === "declined") {
+      assert.deepEqual(result.content, []);
+      assert.equal(result.terminate, true);
+    }
   };
-  const noDialog = { custom: () => assert.fail("Unexpected dialog") };
+  const noDialog = { setWidget: () => assert.fail("Unexpected dialog") };
   for (const mode of ["rpc", "print", "json"]) await run("unavailable", { ...ctx, mode, ui: noDialog });
   await run("unavailable", { ...ctx, hasUI: false, ui: noDialog });
   await run("cancelled", { ...ctx, ui: noDialog }, request, AbortSignal.abort());
   await run("failed", { ...ctx, ui: noDialog }, { ...request, task: "  " });
-  const noSeparate = () => assert.doesNotMatch(displayed.join("\n"), /Принять план и открыть отдельный чат/);
+  const noSeparate = () => assert.doesNotMatch(displayed.join("\n"), /Открыть отдельный чат/);
+  await start();
+  assert.match(notices.pop(), /Нет черновика/);
   await run("here");
   assert.match(displayed.join("\n"), /Pi не запущен в локальной панели Zellij/);
   noSeparate();
@@ -186,12 +201,12 @@ async function checkStagePlan(installPlan, installLauncher) {
     process.env.ZELLIJ_PANE_ID = "7";
     valid = false;
     await run("here");
-    assert.match(displayed.join("\n"), /записанной историей/);
+    assert.match(displayed.join("\n"), /Нужна сохраняемая основная сессия/);
     noSeparate();
     valid = true;
     linked = false;
     await run("here");
-    assert.match(displayed.join("\n"), /intercom не готова/);
+    assert.match(displayed.join("\n"), /Связь с исходной сессией через intercom/);
     noSeparate();
     assert.equal(commands.length, 0);
     linked = true;
@@ -201,12 +216,41 @@ async function checkStagePlan(installPlan, installLauncher) {
     noSeparate();
     assert.equal(commands.length, 1);
     paneExists = true;
-    input = ["tui.select.confirm"];
+    input = ["\r"];
     await run("declined");
-    assert.match(displayed.join("\n"), /Принять план и открыть отдельный чат/);
+    assert.match(displayed.join("\n"), /Открыть отдельный чат/);
+    assert.match(notices.pop(), /\/stage-start/);
     rows = 16;
-    await run("cancelled", ctx, { ...request, task: `${request.task}\n${"Подробности проверки\n".repeat(40)}` });
-    assert.doesNotMatch(displayed.join("\n"), /Не начинать|Принять план/);
+    const long = { ...request, task: `${request.task}\n${"Подробности проверки\n".repeat(40)}\nКОНЕЦ ПЛАНА` };
+    input = ["\x1b"];
+    await run("cancelled", ctx, long);
+    assert.equal(notices.length, 0);
+    await start();
+    assert.equal(notices.length, 0);
+    assert.deepEqual(sent, []);
+    assert.doesNotMatch(firstFrame.join("\n"), /Предыдущий план|КОНЕЦ ПЛАНА/);
+    branch = [...branch, { type: "message", id: "second", message: { role: "user" } }];
+    input = ["\x1b[F", "\x1b"];
+    await start();
+    assert.match(displayed.join("\n"), /КОНЕЦ ПЛАНА/);
+    assert.match(displayed.join("\n"), /Предыдущий план/);
+    assert.equal(notices.length, 0);
+    const revised = { ...request, task: "Обновлённый план" };
+    input = ["\x1b"];
+    await run("cancelled", ctx, revised);
+    input = ["\x1b[F", "\t", "\r"];
+    await start();
+    assert.match(displayed.join("\n"), /Обновлённый план/);
+    assert.doesNotMatch(displayed.join("\n"), /Предыдущий план/);
+    assert.equal(sent.length, 1);
+    assert.ok(sent[0].endsWith(revised.task));
+    await start();
+    assert.match(notices.pop(), /Нет черновика/);
+    input = ["\x1b"];
+    await run("cancelled", ctx, request);
+    events.get("session_shutdown")();
+    await start();
+    assert.match(notices.pop(), /Нет черновика/);
   } finally {
     for (const [i, key] of ["ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"].entries()) {
       if (previous[i] === undefined) delete process.env[key];
