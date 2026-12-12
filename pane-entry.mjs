@@ -37,7 +37,7 @@ try {
   process.env.PI_STAGE_NAME = name;
   process.env.PI_STAGE_SOURCE_ID = sourceId;
   // In-process identity, not inherited by a manually started Pi or a nested terminal.
-  Object.defineProperty(globalThis, Symbol.for("inlay/pi-stage/zellij-launch-v1"), {
+  Object.defineProperty(globalThis, Symbol.for("pi-stage/zellij-launch-v1"), {
     value: Object.freeze({ session, pane, stageId, sourceId }),
   });
   process.argv = [process.execPath, cli, ...args, "--", `Это чат этапа. Выполни только задание ниже; не создавай другие чаты.\n\n${task}`];

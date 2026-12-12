@@ -10,7 +10,7 @@ import { focusStage, observeSource } from "./zellij-focus.ts";
 
 const placements = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"] as const;
 const openModes = ["Открыть и перейти", "Открыть в фоне"] as const;
-const ownership = Symbol.for("inlay/pi-stage/zellij-launch-v1");
+const ownership = Symbol.for("pi-stage/zellij-launch-v1");
 type OwnedPane = { session: string; pane: string; stageId: string; sourceId: string };
 const paneId = (id: string | undefined) => id && /^(?:terminal_)?\d+$/.test(id) ? `terminal_${id.replace(/^terminal_/, "")}` : undefined;
 
@@ -51,86 +51,115 @@ function childArgs(ctx: ExtensionContext, stageId: string): string[] {
   return args;
 }
 
-export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext) => boolean) {
+export type LaunchStatus = "opened" | "cancelled" | "unavailable" | "failed";
+export type LaunchRequest = { name: string; task: string };
+
+export function validStageName(name: string) {
+  return !!name.trim() && name.trim().length <= 60 && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name.trim());
+}
+
+export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext) => boolean, linked: (ctx: ExtensionContext) => boolean) {
   const wrapper = fileURLToPath(new URL("./pane-entry.mjs", import.meta.url));
   let opening = false;
+  const location = () => ({ session: process.env.ZELLIJ_SESSION_NAME, parent: paneId(process.env.ZELLIJ_PANE_ID) });
+  async function unavailable(ctx: ExtensionContext, signal?: AbortSignal): Promise<string | undefined> {
+    const { session, parent } = location();
+    if (ctx.mode !== "tui" || !ctx.hasUI) return "Нужен интерактивный Pi с TUI.";
+    if (!session || !parent || !process.argv[1]) return "Pi не запущен в локальной панели Zellij.";
+    if (!valid(ctx)) return "Нужна сохраняемая основная сессия Pi с записанной историей.";
+    if (!linked(ctx)) return "Связь с исходной сессией через intercom не готова.";
+    try {
+      const result = await pi.exec("zellij", ["--session", session, "action", "list-panes", "--all", "--json"], { timeout: 5000, signal });
+      const rows: unknown = JSON.parse(result.stdout);
+      if (result.code === 0 && Array.isArray(rows) && rows.some((row) => row?.is_plugin === false && !row.exited && `terminal_${row.id}` === parent)) return;
+    } catch { /* Treat stale environment or an unavailable CLI as no launcher. */ }
+    return "Не удалось подтвердить исходную панель в локальном Zellij.";
+  }
+
+  async function open({ name, task }: LaunchRequest, ctx: ExtensionContext, signal?: AbortSignal) {
+    const report = (text: string, status: LaunchStatus) => ({ content: [{ type: "text" as const, text }], details: { status } });
+    const cancelled = () => report("Запуск этапа отменён. Ничего не открыто. Работа здесь и ручной перенос не согласованы.", "cancelled");
+    if (opening || signal?.aborted) return cancelled();
+    if (!validStageName(name) || !task.trim()) return report("Укажите короткое имя и непустое задание.", "failed");
+    name = name.trim();
+    opening = true;
+    let directory: string | undefined;
+    let started = false;
+    let observed: ReturnType<typeof observeSource> | undefined;
+    try {
+      const reason = await unavailable(ctx, signal);
+      if (signal?.aborted) return cancelled();
+      const { session, parent } = location();
+      if (reason || !session || !parent) return report(`${reason ?? "Исходная панель недоступна."} Другой режим не выбран.`, "unavailable");
+      try { observed = observeSource(session, parent, signal); }
+      catch { /* Missing focus observation must not prevent launch. */ }
+      const selected = await ctx.ui.select("Как открыть чат этапа в Zellij?", [...placements], { signal });
+      if (signal?.aborted || !selected || !placements.some((item) => item === selected) || !valid(ctx)) return cancelled();
+      const mode = await ctx.ui.select("Перевести ввод в чат этапа? Zellij может сменить фокус при создании панели.", [...openModes], { signal });
+      if (signal?.aborted || !openModes.some((item) => item === mode) || !valid(ctx)) return cancelled();
+      if (mode === openModes[1]) {
+        observed?.stop();
+        observed = undefined;
+      }
+      const stageId = randomUUID();
+      directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
+      const file = join(directory, "launch.json");
+      const env = Object.fromEntries(["PI_INTERCOM_SCOPE_ID", "PI_INTERCOM_TRANSPORT", "PI_INTERCOM_TCP"].map((key) => [key, process.env[key] ?? null]));
+      await writeFile(file, JSON.stringify({
+        session, parent, stageId, sourceId: ctx.sessionManager.getSessionId(), name, task,
+        cli: resolve(process.argv[1]), args: childArgs(ctx, stageId), env,
+      }), { mode: 0o600, flag: "wx" });
+      if (signal?.aborted || !valid(ctx)) return cancelled();
+      const command = ["--", process.execPath, wrapper, file];
+      const tab = selected === placements[4];
+      const direction = selected === placements[2] ? ["--direction", "right"] : selected === placements[3] ? ["--direction", "down"] : [];
+      const layout = tab
+        ? ["new-tab", "--no-focus", "--name", "pi-stage"]
+        : ["new-pane", "--no-focus", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
+      const client = observed?.client;
+      const result = await pi.exec("zellij", ["--session", session, "action", ...layout, "--cwd", ctx.cwd, ...command], { timeout: 5000 });
+      const id = result.stdout.trim();
+      const failed = () => report("Zellij не подтвердил запуск панели. Проверьте панели вручную; повторного запуска не было.", "failed");
+      if (result.code !== 0 || !(tab ? /^\d+$/.test(id) : /^terminal_\d+$/.test(id))) return failed();
+      const pane = await waitForPane(directory, signal);
+      if (!pane) return failed();
+      if (tab) {
+        const listed = await pi.exec("zellij", ["--session", session, "action", "list-panes", "--all", "--json"], { timeout: 5000 });
+        const rows: unknown = JSON.parse(listed.stdout);
+        if (listed.code !== 0 || !Array.isArray(rows) || !rows.some((row) => row.is_plugin === false && `terminal_${row.id}` === pane && String(row.tab_id) === id)) return failed();
+      } else if (pane !== id) return failed();
+      if (signal?.aborted || !valid(ctx)) return failed();
+      await writeFile(join(directory, "start"), "", { mode: 0o600, flag: "wx" });
+      started = true;
+      if (observed) {
+        void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal);
+        observed = undefined; // Focus owns the observation and never gates launch.
+      }
+      const pending = directory;
+      setTimeout(() => { void rm(pending, { recursive: true, force: true }).catch(() => {}); }, 30_000).unref();
+      return report("Панель чата этапа открыта. Итог можно передать только после отдельного подтверждения в дочернем Pi.", "opened");
+    } catch {
+      return report("Не удалось подтвердить запуск панели Zellij. Повторного запуска не было.", "failed");
+    } finally {
+      opening = false;
+      observed?.stop();
+      if (directory && !started) await rm(directory, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+
   pi.registerTool({
     name: "stage_open",
     label: "Открыть чат этапа",
-    description: "После согласования отдельного чата предложить размещение нового Pi в Zellij и выбор перевода ввода. Не передаёт переписку и не запускает ничего при отмене.",
+    description: "Если пользователь уже словами согласовал тот же план и связанный отдельный чат, открыть меню размещения и фокуса без повторной приёмки плана.",
+    promptGuidelines: ["Перед вызовом stage_open прочитай скилл stage-workflow и адаптер Pi. Не вызывай stage_open после stage_plan: при отдельном выборе stage_plan сам запускает лаунчер."],
     parameters: Type.Object({
       name: Type.String({ description: "Короткое нейтральное имя этапа", maxLength: 60 }),
-      task: Type.String({ description: "Полное самодостаточное задание без переписки основного чата" }),
+      task: Type.String({ description: "Полное согласованное задание без переписки основного чата" }),
     }),
     executionMode: "sequential",
-    async execute(_callId, { name, task }, signal, _onUpdate, ctx) {
-      const report = (text: string, status: "opened" | "cancelled" | "unavailable" | "failed") => ({ content: [{ type: "text" as const, text }], details: { status } });
-      const cancelled = () => report("Запуск этапа отменён. Ничего не открыто.", "cancelled");
-      const session = process.env.ZELLIJ_SESSION_NAME;
-      const parent = paneId(process.env.ZELLIJ_PANE_ID);
-      if (ctx.mode !== "tui" || !session || !parent || !process.argv[1] || !valid(ctx)) return report("Нужна сохраняемая основная сессия Pi в локальном Zellij.", "unavailable");
-      if (opening || signal?.aborted) return cancelled();
-      name = name.trim();
-      if (!name || name.length > 60 || /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(name) || !task.trim()) return report("Укажите короткое имя и непустое задание.", "failed");
-      opening = true;
-      let directory: string | undefined;
-      let started = false;
-      let observed: ReturnType<typeof observeSource> | undefined;
-      try {
-        try { observed = observeSource(session, parent, signal); }
-        catch { /* Missing focus observation must not prevent launch. */ }
-        const selected = await ctx.ui.select("Как открыть чат этапа в Zellij?", [...placements], { signal });
-        if (signal?.aborted || !selected || !placements.some((item) => item === selected) || !valid(ctx)) return cancelled();
-        const mode = await ctx.ui.select("Перевести ввод в чат этапа? Zellij может сменить фокус при создании панели.", [...openModes], { signal });
-        if (signal?.aborted || !openModes.some((item) => item === mode) || !valid(ctx)) return cancelled();
-        if (mode === openModes[1]) {
-          observed?.stop();
-          observed = undefined;
-        }
-        const stageId = randomUUID();
-        directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
-        const file = join(directory, "launch.json");
-        const env = Object.fromEntries(["PI_INTERCOM_SCOPE_ID", "PI_INTERCOM_TRANSPORT", "PI_INTERCOM_TCP"].map((key) => [key, process.env[key] ?? null]));
-        await writeFile(file, JSON.stringify({
-          session, parent, stageId, sourceId: ctx.sessionManager.getSessionId(), name, task,
-          cli: resolve(process.argv[1]), args: childArgs(ctx, stageId), env,
-        }), { mode: 0o600, flag: "wx" });
-        if (signal?.aborted || !valid(ctx)) return cancelled();
-        const command = ["--", process.execPath, wrapper, file];
-        const tab = selected === placements[4];
-        const direction = selected === placements[2] ? ["--direction", "right"] : selected === placements[3] ? ["--direction", "down"] : [];
-        const layout = tab
-          ? ["new-tab", "--no-focus", "--name", "pi-stage"]
-          : ["new-pane", "--no-focus", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
-        const client = observed?.client;
-        const result = await pi.exec("zellij", ["--session", session, "action", ...layout, "--cwd", ctx.cwd, ...command], { timeout: 5000 });
-        const id = result.stdout.trim();
-        const failed = () => report("Zellij не подтвердил запуск панели. Проверьте панели вручную; повторного запуска не было.", "failed");
-        if (result.code !== 0 || !(tab ? /^\d+$/.test(id) : /^terminal_\d+$/.test(id))) return failed();
-        const pane = await waitForPane(directory, signal);
-        if (!pane) return failed();
-        if (tab) {
-          const listed = await pi.exec("zellij", ["--session", session, "action", "list-panes", "--all", "--json"], { timeout: 5000 });
-          const rows: unknown = JSON.parse(listed.stdout);
-          if (listed.code !== 0 || !Array.isArray(rows) || !rows.some((row) => row.is_plugin === false && `terminal_${row.id}` === pane && String(row.tab_id) === id)) return failed();
-        } else if (pane !== id) return failed();
-        if (signal?.aborted || !valid(ctx)) return failed();
-        await writeFile(join(directory, "start"), "", { mode: 0o600, flag: "wx" });
-        started = true;
-        if (observed) {
-          void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal);
-          observed = undefined; // Focus owns the observation and never gates launch.
-        }
-        const pending = directory;
-        setTimeout(() => { void rm(pending, { recursive: true, force: true }).catch(() => {}); }, 30_000).unref();
-        return report("Панель чата этапа открыта. Итог можно передать только после отдельного подтверждения в дочернем Pi.", "opened");
-      } catch {
-        return report("Не удалось подтвердить запуск панели Zellij. Повторного запуска не было.", "failed");
-      } finally {
-        opening = false;
-        observed?.stop();
-        if (directory && !started) await rm(directory, { recursive: true, force: true }).catch(() => {});
-      }
-    },
+    execute: async (_callId, request, signal, _onUpdate, ctx) => open(request, ctx, signal),
   });
+  return { unavailable, open };
 }
+
+export type Launcher = ReturnType<typeof installLauncher>;

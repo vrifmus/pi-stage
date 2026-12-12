@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-const key = "inlay/pi-stage/progress";
+const key = "pi-stage/progress";
 const heartbeatMs = 2_000;
 const pollMs = 750;
 const staleMs = 8_000;

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -22,7 +22,7 @@ const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl");
 const stagePackage = fileURLToPath(new URL(".", import.meta.url));
 const sourceId = randomUUID(), decoyId = randomUUID();
 const title = 'Этап & $(fixture) "тест"';
-const task = '@literal.md\n--resume\nТолько синтетическое задание & $(fixture) "тест". Покажи проверки, спроси о приёмке, после неё вызови stage_ready и выдай отдельный итог. Передачу пользователь выбирает отдельно.';
+const task = '@literal.md\n--resume\nЦель: только синтетическое задание & $(fixture) "тест".\nГраницы: без рабочих чатов.\nПроверки: покажи результат и спроси о приёмке. После неё вызови stage_ready и выдай отдельный итог. Передачу пользователь выбирает отдельно.';
 const resultText = "Полный синтетический итог из настоящей панели.";
 const question = "Можно завершить этап?";
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PI_|OPENAI_|ANTHROPIC_|ZELLIJ|TERM_PROGRAM|MSYSTEM|NODE_)/.test(k)));
@@ -53,14 +53,15 @@ let step = 0;
 const server = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
-  const { messages } = JSON.parse(body);
-  fixtureRequests.push(messages);
+  const { messages, tools } = JSON.parse(body);
+  fixtureRequests.push({ messages, tools });
   const content = messages.filter((m) => m.role === "user").at(-1)?.content;
-  const input = typeof content === "string" ? content : JSON.stringify(content);
+  const input = typeof content === "string" ? content : content?.map((part) => part.text ?? "").join("\n") ?? "";
   const hasToolResult = messages.at(-1)?.role === "tool";
   let tool;
   if (!hasToolResult && input?.includes('LAUNCH_FIXTURE')) tool = ['stage_open', { name: title, task }];
-  const approved = /Заверши этап|\/stage-finish/.test(input);
+  if (!hasToolResult && input?.includes('PLAN_FIXTURE')) tool = ['stage_plan', { name: title, task }];
+  const approved = /^(?:Заверши этап|\/stage-finish)$/.test(input.trim());
   if (!tool && !hasToolResult && approved) tool = ['stage_ready', {}];
   const delta = tool ? { role: "assistant", tool_calls: [{ index: 0, id: `test_${++step}`, type: "function", function: { name: tool[0], arguments: JSON.stringify(tool[1]) } }] }
     : { role: "assistant", content: approved ? resultText : /ASK_APPROVAL|MANUAL_LINK_FIXTURE/.test(input) ? `FIXTURE_READY\n${question}` : "FIXTURE_READY" };
@@ -79,7 +80,7 @@ export default (pi) => {
   pi.on('session_start', (_ev, ctx) => {
     if (ctx.sessionManager.getSessionId() !== ${JSON.stringify(decoyId)}) return;
     pi.events.emit('intercom:extension-register', {
-      namespace: 'inlay/pi-stage/v1/${sourceId}', ownerEligible: false, onReady: (value) => { channel = value; }, onEvent() {},
+      namespace: 'pi-stage/v1/${sourceId}', ownerEligible: false, onReady: (value) => { channel = value; }, onEvent() {},
     });
   });
   pi.registerCommand('fixture-foreign-ack', { description: 'Send exact payload from a non-owner', handler: async (_args, ctx) => {
@@ -103,7 +104,7 @@ export default (pi) => {
   await writeFile(join(agent, "models.json"), JSON.stringify({ providers: { fixture: {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "synthetic-key-do-not-use", models: [{ id: "local-fixture" }],
   } } }));
-  const cliArgs = [cli, "--offline", "--no-mcp", "--no-context-files", "--no-prompt-templates", "--no-approve",
+  const cliArgs = [cli, "--offline", "--no-mcp", "--no-prompt-templates", "--no-approve",
     "--model", "fixture/local-fixture", "--session-dir", root, "--no-extensions", "-e", audit, "-e", stagePackage];
   const start = ["--config", config, "attach", ptyPackages ? "--create" : "--create-background", session, "--", process.execPath, ...cliArgs, "--session", source];
   const options = { cwd: root, env, stdio: "ignore" };
@@ -132,6 +133,12 @@ except EOFError:
   await visible(manual, "INITIAL_FIXTURE");
   await action("hide-floating-panes", "--tab-id", "0");
   await sleep(500);
+  await enter(parent, "/skill:stage-workflow");
+  await until("Скилл stage-workflow не загружен по команде", () => fixtureRequests.some(({ messages }) => messages.some((message) => {
+    const content = typeof message.content === "string" ? message.content : JSON.stringify(message.content);
+    return message.role === "user" && content.includes('skill name=') && content.includes('Если тот же план и чат уже явно согласованы словами');
+  })));
+  await visible(parent, "FIXTURE_READY");
   const before = await paneIdentities();
   await enter(parent, "LAUNCH_FIXTURE_CANCEL");
   await visible(parent, "Как открыть чат этапа в Zellij?");
@@ -152,7 +159,61 @@ except EOFError:
   assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
   console.log("PASS: отмена выбора перевода ввода — новых панелей и сессий нет");
 
-  await enter(parent, "LAUNCH_FIXTURE_OPEN");
+  const planChoice = "Принять план и открыть отдельный чат";
+  async function showPlan(marker) {
+    await enter(parent, marker);
+    await visible(parent, "Границы: без рабочих чатов");
+    const displayed = await screen(parent);
+    assert.match(displayed, /^Цель: только синтетическое задание/m);
+    assert.match(displayed, /Границы: без рабочих чатов/);
+    assert.match(displayed, /Проверки: покажи результат/);
+    for (let i = 0; i < 10 && !(await screen(parent)).includes(planChoice); i++) {
+      await keys(parent, 27, 91, 54, 126); // PgDn.
+      await sleep(100);
+    }
+    await visible(parent, planChoice);
+  }
+  async function pickPlan(count) {
+    for (let i = 0; i < count; i++) await keys(parent, 27, 91, 66);
+    await keys(parent, 13);
+  }
+  async function checkPlan(statuses) {
+    await until("Вызов stage_plan не закончен", async () => {
+      const entries = await records(source);
+      if (entries.at(-1)?.message?.role !== "assistant" || entries.at(-1)?.message?.stopReason !== "stop") return false;
+      const results = entries.filter((entry) => entry.message?.toolName === "stage_plan");
+      if (results.length !== statuses.length) return false;
+      assert.deepEqual(results.map((entry) => entry.message.details?.status), statuses);
+      return true;
+    });
+    assert.deepEqual(await paneIdentities(), before);
+    assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
+  }
+  await showPlan("PLAN_FIXTURE_ESCAPE");
+  await keys(parent, 27);
+  await checkPlan(["cancelled"]);
+  await showPlan("PLAN_FIXTURE_DECLINE");
+  await pickPlan(0);
+  await checkPlan(["cancelled", "declined"]);
+  await showPlan("PLAN_FIXTURE_HERE");
+  await pickPlan(1);
+  await checkPlan(["cancelled", "declined", "here"]);
+  await showPlan("PLAN_FIXTURE_ESCAPE_LAYOUT");
+  await pickPlan(2);
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await keys(parent, 27);
+  await checkPlan(["cancelled", "declined", "here", "cancelled"]);
+  await showPlan("PLAN_FIXTURE_ESCAPE_FOCUS");
+  await pickPlan(2);
+  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await keys(parent, 13);
+  await visible(parent, "Открыть в фоне");
+  await keys(parent, 27);
+  await checkPlan(["cancelled", "declined", "here", "cancelled", "cancelled"]);
+  console.log("PASS: stage_plan показал план; отказ, работа здесь и Esc на каждом шаге не создали панели или истории");
+
+  await showPlan("PLAN_FIXTURE_OPEN");
+  await pickPlan(2);
   await visible(parent, "Как открыть чат этапа в Zellij?");
   // Auto, Stack, Right split, Lower split, Tab.
   for (let i = 0; i < (ptyPackages ? 4 : 3); i++) await keys(parent, 27, 91, 66);
@@ -164,7 +225,7 @@ except EOFError:
     const file = (await readdir(root)).find((f) => f.endsWith(".jsonl") && !["source.jsonl", "decoy.jsonl"].includes(f));
     if (file) return join(root, file);
     const sourceRecords = await records(source);
-    const last = sourceRecords.findLast((entry) => entry.message?.toolName === 'stage_open');
+    const last = sourceRecords.findLast((entry) => entry.message?.toolName === 'stage_plan');
     if (last?.message.details?.status === 'failed') assert.fail(last.message.content[0].text);
   });
   const entries = await records(stageFile);
@@ -173,7 +234,29 @@ except EOFError:
   const initialText = entries.find((e) => e.message?.role === "user").message.content[0].text;
   assert.ok(initialText.endsWith(task), `Искажение задания: ${JSON.stringify(initialText)}`);
   assert.doesNotMatch(JSON.stringify(entries), /SOURCE_HISTORY_MARKER|DECOY_HISTORY_MARKER/);
-  await until("Задание не дошло до тестового провайдера без истории источника", () => fixtureRequests.some((request) => !JSON.stringify(request).includes("SOURCE_HISTORY_MARKER") && JSON.stringify(request).includes("@literal.md")));
+  const opened = await until("Нет результата stage_plan о запуске", async () => (await records(source)).findLast((entry) => entry.message?.toolName === "stage_plan" && entry.message.details?.status === "opened"));
+  const sourceEntries = await records(source);
+  const openTurn = sourceEntries.slice(sourceEntries.findLastIndex((entry) => entry.message?.role === "user"));
+  const calls = openTurn.flatMap((entry) => Array.isArray(entry.message?.content) ? entry.message.content.filter((part) => part.type === "toolCall") : []);
+  assert.deepEqual(calls.map(({ name }) => name), ["stage_plan"]);
+  assert.equal(opened.message.toolCallId, calls[0].id);
+  const sourceRequest = fixtureRequests.find(({ messages }) => JSON.stringify(messages).includes("PLAN_FIXTURE_OPEN"));
+  const stageRequest = await until("Задание не дошло до тестового провайдера без истории источника", () =>
+    fixtureRequests.find(({ messages }) => !JSON.stringify(messages).includes("SOURCE_HISTORY_MARKER") && JSON.stringify(messages).includes("@literal.md")));
+  for (const [request, expected, absent] of [[sourceRequest, "stage_open", "stage_ready"], [stageRequest, "stage_ready", "stage_open"]]) {
+    const prompt = JSON.stringify(request.messages.filter((m) => m.role === "system" || m.role === "developer"));
+    for (const skill of ["stage-workflow", "pi-intercom"]) {
+      assert.equal(prompt.split(`<name>${skill}</name>`).length - 1, 1, `Ожидался один скилл ${skill}`);
+    }
+    const names = request.tools.map((tool) => tool.function?.name);
+    assert.ok(names.includes(expected) && names.includes("intercom") && !names.includes(absent));
+    if (expected === "stage_open") {
+      assert.ok(names.includes("stage_plan"));
+      assert.match(prompt, /Вызови только stage_plan вместо двух вопросов/);
+      assert.match(prompt, /тот же план и чат уже явно согласованы словами/);
+    } else assert.ok(!names.includes("stage_plan"));
+  }
+  console.log("PASS: манифест загрузил оба скилла по одному разу, инструменты соответствуют роли сессии");
   const child = await until("Автоматическая панель не найдена", async () => {
     const rows = JSON.parse(await panes());
     const candidate = rows.find((row) => row.title === "pi-stage" && !row.is_plugin) ?? rows.find((row) => row.id !== undefined && !row.is_plugin && ![parent, extra, manual].includes(`terminal_${row.id}`));
@@ -241,6 +324,8 @@ await import(pathToFileURL(process.argv[1]).href);`);
   assert.equal((await results()).length, 2);
   assert.ok(JSON.parse(await panes()).some((row) => !row.is_plugin && !row.exited && `terminal_${row.id}` === linked));
   console.log("PASS: вручную запущенный связанный Pi получил корректный ACK, но его панель осталась открыта");
+  for (const dir of [agent, root]) await assert.rejects(access(join(dir, "AGENTS.md")), { code: "ENOENT" });
+  console.log("PASS: AGENTS.md в профиле и рабочем каталоге не создаётся");
 } catch (error) {
   if (native) {
     const rows = JSON.parse(await panes().catch(() => '[]'));

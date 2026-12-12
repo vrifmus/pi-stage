@@ -138,6 +138,83 @@ async function checkPreviewFocus(preview) {
   }
 }
 
+async function checkStagePlan(installPlan, installLauncher) {
+  const request = { name: "Fixture", task: "Цель: fixture\nГраницы: нет правок\nПроверки: fixture" };
+  const tools = new Map(), commands = [];
+  let valid = true, linked = true, paneExists = true;
+  const pi = {
+    registerTool: (tool) => tools.set(tool.name, tool),
+    exec: async (name, args) => {
+      commands.push([name, ...args]);
+      assert.equal(args[3], "list-panes", "Only a read-only probe is allowed in this fixture");
+      return { code: 0, stdout: JSON.stringify(paneExists ? [{ id: 7, is_plugin: false }] : []) };
+    },
+  };
+  installPlan(pi, installLauncher(pi, () => valid, () => linked));
+  const tool = tools.get("stage_plan");
+  let displayed = [], input = ["tui.select.down", "tui.select.confirm"], rows = 30;
+  const ctx = { mode: "tui", hasUI: true, ui: {
+    custom: async (factory) => {
+      let choice;
+      const component = factory({ terminal: { rows }, requestRender() {} }, { fg: (_color, text) => text },
+        { matches: (key, action) => key === action }, (value) => { choice = value; });
+      displayed = component.render(90);
+      try { for (const key of input) component.handleInput(key); }
+      finally { component.dispose(); }
+      return choice;
+    },
+    select: () => assert.fail("Placement should not be requested"),
+  } };
+  const run = async (expected, context = ctx, params = request, signal = undefined) => {
+    const result = await tool.execute("fixture", params, signal, undefined, context);
+    assert.deepEqual(result.details, { status: expected });
+    assert.deepEqual(result.structuredContent, result.details);
+    return result.content[0].text;
+  };
+  const noDialog = { custom: () => assert.fail("Unexpected dialog") };
+  for (const mode of ["rpc", "print", "json"]) await run("unavailable", { ...ctx, mode, ui: noDialog });
+  await run("unavailable", { ...ctx, hasUI: false, ui: noDialog });
+  await run("cancelled", { ...ctx, ui: noDialog }, request, AbortSignal.abort());
+  await run("failed", { ...ctx, ui: noDialog }, { ...request, task: "  " });
+  const noSeparate = () => assert.doesNotMatch(displayed.join("\n"), /Принять план и открыть отдельный чат/);
+  await run("here");
+  assert.match(displayed.join("\n"), /Pi не запущен в локальной панели Zellij/);
+  noSeparate();
+  const previous = [process.env.ZELLIJ_SESSION_NAME, process.env.ZELLIJ_PANE_ID];
+  try {
+    process.env.ZELLIJ_SESSION_NAME = "pi-stage-fixture-synthetic";
+    process.env.ZELLIJ_PANE_ID = "7";
+    valid = false;
+    await run("here");
+    assert.match(displayed.join("\n"), /записанной историей/);
+    noSeparate();
+    valid = true;
+    linked = false;
+    await run("here");
+    assert.match(displayed.join("\n"), /intercom не готова/);
+    noSeparate();
+    assert.equal(commands.length, 0);
+    linked = true;
+    paneExists = false;
+    await run("here");
+    assert.match(displayed.join("\n"), /Не удалось подтвердить исходную панель/);
+    noSeparate();
+    assert.equal(commands.length, 1);
+    paneExists = true;
+    input = ["tui.select.confirm"];
+    await run("declined");
+    assert.match(displayed.join("\n"), /Принять план и открыть отдельный чат/);
+    rows = 16;
+    await run("cancelled", ctx, { ...request, task: `${request.task}\n${"Подробности проверки\n".repeat(40)}` });
+    assert.doesNotMatch(displayed.join("\n"), /Не начинать|Принять план/);
+  } finally {
+    for (const [i, key] of ["ZELLIJ_SESSION_NAME", "ZELLIJ_PANE_ID"].entries()) {
+      if (previous[i] === undefined) delete process.env[key];
+      else process.env[key] = previous[i];
+    }
+  }
+}
+
 await writeFile(audit, `import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
@@ -145,7 +222,18 @@ import { render } from ${JSON.stringify(fileURLToPath(new URL("./progress.ts", i
 import { preview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
 ${checkProgressRender.toString()}
 ${checkPreviewFocus.toString()}
+import { installPlan } from ${JSON.stringify(fileURLToPath(new URL("./plan.ts", import.meta.url)).replaceAll("\\", "/"))};
+import { installLauncher } from ${JSON.stringify(fileURLToPath(new URL("./zellij.ts", import.meta.url)).replaceAll("\\", "/"))};
+${checkStagePlan.toString()}
 export default (pi) => {
+  pi.registerCommand('test-stage-plan', { description: 'Check launch availability and fallback', handler: async (_args, ctx) => {
+    try {
+      await checkStagePlan(installPlan, installLauncher);
+      ctx.ui.notify('STAGE_PLAN: OK', 'info');
+    } catch (error) {
+      ctx.ui.notify('STAGE_PLAN: ' + error.message, 'error');
+    }
+  }});
   pi.registerCommand('test-progress-render', { description: 'Check progress rendering and preview focus', handler: async (_args, ctx) => {
     try {
       checkProgressRender(render, visibleWidth, stripVTControlCharacters);
@@ -306,6 +394,11 @@ try {
   const renderResult = source.text(renderAt).split(/\x1b\]8;;\x07|\r?\n/)
     .find((line) => line.includes("PROGRESS_RENDER:"))?.trim();
   assert.equal(renderResult, "PROGRESS_RENDER: OK");
+  const planAt = source.mark();
+  source.send("/test-stage-plan\r");
+  await source.expect("STAGE_PLAN:", planAt);
+  assert.match(source.text(planAt), /STAGE_PLAN: OK/);
+  console.log("PASS: stage_plan — безопасный выбор без Zellij, истории, intercom или TUI; исходы структурированы");
   console.log("PASS: цветовые фрагменты всех фаз, Unicode, перенос и отступы виджета");
   assert.ok(!source.text(0).includes("STAGE_FIRST_MESSAGE"));
   assert.ok(!decoy.text(0).includes("┌─ Этапы"));
