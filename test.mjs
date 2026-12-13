@@ -4,14 +4,14 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 
 const [cliArg] = process.argv.slice(2);
-if (!cliArg) throw new Error("Usage: node test.mjs <Pi 1.9.0 dist/bundle/cli.js>");
+if (!cliArg) throw new Error("Usage: node test.mjs <Pi 1.10.0 dist/bundle/cli.js>");
 const cli = resolve(cliArg);
 const intercom = fileURLToPath(new URL("./node_modules/pi-intercom/index.ts", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "pi-stage-test-"));
@@ -370,7 +370,7 @@ const toolResults = async (name) => (await records(name)).filter((entry) => entr
 
 const names = async (name) => (await records(name)).filter((entry) => entry.type === "session_info").map((entry) => entry.name);
 
-async function start(name, source, dropAck = false, responses = [], { stageName, cliName, width, noIntercom } = {}) {
+async function start(name, source, dropAck = false, responses = [], { stageName, cliName, width, noIntercom, file = files[name], newSessionId } = {}) {
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PI_|OPENAI_|ANTHROPIC_|ZELLIJ|TERM_PROGRAM|MSYSTEM|NODE_)/.test(k)));
   const model = `fixture-${name}`;
   scripts.set(model, responses.slice());
@@ -379,7 +379,7 @@ async function start(name, source, dropAck = false, responses = [], { stageName,
   if (source) env.PI_STAGE_SOURCE_ID = source;
   if (stageName !== undefined) env.PI_STAGE_NAME = stageName;
   if (dropAck) env.PI_STAGE_TEST_DROP_FIRST_ACK = "1";
-  const command = [bootstrap, cli, "--offline", "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve", "-e", stageExtension, ...(noIntercom ? [] : ["-e", intercom]), "-e", audit, "--model", `fixture/${model}`, "--session-dir", root, "--session", files[name]];
+  const command = [bootstrap, cli, "--offline", "--no-extensions", "--no-mcp", "--no-context-files", "--no-skills", "--no-prompt-templates", "--no-approve", "-e", stageExtension, ...(noIntercom ? [] : ["-e", intercom]), "-e", audit, "--model", `fixture/${model}`, "--session-dir", root, ...(newSessionId ? ["--session-id", newSessionId] : ["--session", file])];
   if (cliName) command.push("--name", cliName);
   const child = spawn(process.execPath, command, { cwd: root, env });
   terms.add(child);
@@ -404,13 +404,18 @@ async function start(name, source, dropAck = false, responses = [], { stageName,
   await sleep(2000);
   if (width) terminal.send("\x15");
   terminal.send("/stage-id\r");
-  await terminal.expect(width ? ids[name].slice(0, 8) : ids[name]);
+  const id = newSessionId ?? ids[name];
+  await terminal.expect(width ? id.slice(0, 8) : id);
   return terminal;
 }
 async function stop(child) {
   if (child.exitCode === null) child.stdin.write("\x04");
-  for (let i = 0; i < 40 && child.exitCode === null; i++) await sleep(50);
-  if (child.exitCode === null) child.kill();
+  for (let i = 0; i < 40 && child.exitCode === null && child.signalCode === null; i++) await sleep(50);
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, "exit");
+    child.kill();
+    await exited;
+  }
   terms.delete(child);
 }
 async function preview(t) {
@@ -451,6 +456,26 @@ try {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "synthetic-key-do-not-use",
     models: Object.keys(files).map((name) => ({ id: `fixture-${name}` })),
   } } }));
+  const freshId = randomUUID();
+  const fresh = await start("short", ids.source, false, [{ text: "FIRST_REPLY_AFTER_RELOAD" }], { newSessionId: freshId });
+  const findFresh = async () => (await readdir(root)).find((name) => name.endsWith(`${freshId}.jsonl`));
+  assert.equal(await findFresh(), undefined, "The new stage must not have a history file yet");
+  const reloadAt = fresh.mark();
+  fresh.send("/reload\r");
+  await fresh.expect("Reloaded keybindings", reloadAt);
+  assert.equal(await findFresh(), undefined, "Reload must not create the history by itself");
+  await prompt(fresh, "First message after reloading the fresh stage");
+  const freshFileName = await findFresh();
+  assert.ok(freshFileName, "The first turn must create the history file");
+  const freshFile = join(root, freshFileName);
+  const bindings = (await readFile(freshFile, "utf8")).trim().split(/\r?\n/).map((line) => JSON.parse(line))
+    .filter((entry) => entry.customType === "pi-stage/source-binding-v1");
+  assert.deepEqual(bindings.map(({ data }) => [data.stageId, data.sourceId]), [[freshId, ids.source]],
+    "Reload before the first turn must preserve the deferred source binding");
+  await stop(fresh.child);
+  await rm(freshFile);
+  console.log("PASS: /reload до первого сообщения не теряет отложенную привязку нового этапа");
+
   const decoy = await start("decoy"); // Same cwd, agent directory, pool and broker; a different session ID.
   let stage = await start("stage", ids.source, false, [
     { ready: true }, { text: "Обычный ответ без приёмки" },
@@ -603,7 +628,35 @@ try {
   stage.send("\x1b");
   await sleep(350);
   await stop(stage.child);
-  stage = await start("stage", ids.source);
+  const savedStage = await readFile(files.stage, "utf8");
+  const sourceBinding = (await custom("stage", "pi-stage/source-binding-v1"))[0];
+  assert.deepEqual([sourceBinding.data.stageId, sourceBinding.data.sourceId], [ids.stage, ids.source]);
+  const resumeStage = async (term) => {
+    let from = term.mark(); term.send("/resume\r");
+    await term.expect("Проверка доставки", from);
+    term.send("Проверка доставки");
+    await sleep(250);
+    from = term.mark(); term.send("\r");
+    await term.expect("Resumed session", from);
+    from = term.mark(); term.send("/stage-id\r");
+    await term.expect(ids.stage, from);
+  };
+  stage = await start("short");
+  await resumeStage(stage);
+  const resumedStage = await readFile(files.stage, "utf8");
+  assert.ok(resumedStage.startsWith(savedStage), "Resume preserves the prior history");
+  assert.deepEqual(await custom("stage", "pi-stage/source-binding-v1"), [sourceBinding]);
+  assert.deepEqual(await frozen("stage"), []);
+  assert.deepEqual(await received("source"), []);
+  at = await preview(stage);
+  await stage.expect(`Получатель: ${ids.source}`, at);
+  stage.send("\x1b");
+  await sleep(300);
+  assert.ok(await readFile(files.stage, "utf8") === resumedStage, "Esc must not write the stage history");
+  await preview(stage);
+  await stage.expect("Исходная сессия недоступна.", await send(stage));
+  assert.deepEqual(await frozen("stage"), []);
+  assert.deepEqual(await received("source"), []);
   assert.deepEqual(await names("stage"), ["Проверка доставки"]);
   source = await start("source", undefined, true);
   at = await preview(stage);
@@ -619,10 +672,58 @@ try {
   assert.equal(JSON.parse(await readFile(stageFile, "utf8")).phase, "ready");
   assert.doesNotMatch(await widgetFrame(source), /┌─ Этапы|Проверка доставки|Нет связи/);
 
+  await stop(stage.child);
   await stop(source.child);
   source = await start("source", undefined, false, [{ text: "Ручной текст получен" }]);
   assert.doesNotMatch(source.text(0), /┌─ Этапы|Проверка доставки|Нет связи/);
-  await preview(stage);
+  const retryHistory = await readFile(files.stage, "utf8");
+  const sourceBeforeRetry = await readFile(files.source, "utf8");
+  const copied = join(root, "copied-stage.jsonl");
+  const retryLines = retryHistory.trimEnd().split(/\r?\n/);
+  const missing = retryLines.flatMap((line) => {
+    const entry = JSON.parse(line);
+    if (entry.id === sourceBinding.id) return [];
+    return [entry.parentId === sourceBinding.id ? JSON.stringify({ ...entry, parentId: sourceBinding.parentId }) : line];
+  }).join("\n") + "\n";
+  const checkNoRoute = async (term) => {
+    const from = term.mark(); term.send("/stage-finish\r");
+    await term.expect("откройте интерактивную сессию этапа", from);
+    assert.doesNotMatch(term.text(from), /┌─ Итог/);
+    await stop(term.child);
+    assert.equal(await readFile(files.source, "utf8"), sourceBeforeRetry);
+  };
+  await writeFile(copied, retryHistory);
+  await checkNoRoute(await start("stage", undefined, false, [], { file: copied })); // Same UUID, different physical file.
+  assert.ok(await readFile(copied, "utf8") === retryHistory, "Copied history must not be rewritten");
+  for (const [history, explicit] of [
+    [missing, undefined], // Previous acceptance and frozen payload are not a binding.
+    [retryHistory, ids.decoy], // Even explicit startup must not overwrite an existing address.
+    [retryHistory.replace(JSON.stringify(sourceBinding), JSON.stringify({ ...sourceBinding, data: { ...sourceBinding.data, stageId: ids.decoy } })), undefined],
+    [retryHistory + JSON.stringify({ ...sourceBinding, id: "f1a2b3c4", parentId: JSON.parse(retryLines.at(-1)).id,
+      data: { ...sourceBinding.data, sourceId: ids.decoy } }) + "\n", ids.source],
+  ]) {
+    await writeFile(files.stage, history); // In-place: preserve the physical identity for conflict tests.
+    await checkNoRoute(await start("stage", explicit));
+    assert.ok(await readFile(files.stage, "utf8") === history, "Refused link must not rewrite history");
+  }
+  await writeFile(files.stage, retryHistory);
+  await writeFile(copied, missing);
+  const holder = await start("stage", undefined, false, [], { file: copied });
+  const refused = await start("stage");
+  await refused.expect(`Intercom is offline: session id ${ids.stage} is held`);
+  await preview(refused);
+  await refused.expect("Исходная сессия недоступна.", await send(refused));
+  assert.equal(await readFile(files.source, "utf8"), sourceBeforeRetry);
+  assert.deepEqual(await frozen("stage"), outbox);
+  assert.equal((await custom("stage", "intercom_session_held")).length, 1);
+  console.log("PASS: no route from a legacy, copied, foreign or conflicting binding; broker refusal leaves the source untouched");
+  await stop(refused.child);
+  await stop(holder.child);
+  await rm(copied);
+  stage = await start("short");
+  await resumeStage(stage);
+  at = await preview(stage);
+  await stage.expect("Повторить отправку", at);
   await stage.expect("Исходная сессия подтвердила запись итога.", await send(stage));
   assert.deepEqual(await received("source"), first);
   assert.deepEqual(await received("decoy"), []);
@@ -639,7 +740,8 @@ try {
   assert.doesNotMatch(staleFrame, /Остаток доставки/);
   await rm(staleFile);
   stage = await start("stage", ids.source);
-  console.log("PASS: новая приёмка, потеря ACK и повтор без дубля; записанный этап скрыт до ACK, после перезапуска и при перезаписи heartbeat; другой этап теряет связь");
+  console.log("PASS: /resume без переменной после выхода Pi: точный UUID, Esc, недоступный источник, явная доставка и повтор без дубля после потери ACK и повторного /resume");
+  console.log("PASS: записанный этап скрыт до ACK, после перезапуска и при перезаписи heartbeat; другой этап теряет связь");
 
   widgetAt = source.mark();
   const over = await start("long", ids.source, false, [{ ready: true }, { text: long }], { stageName: "Не выбранное имя", cliName: "Имя из CLI" });

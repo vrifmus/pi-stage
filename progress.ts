@@ -87,9 +87,9 @@ export function render(rows: Row[], extra: number, width: number, theme: Theme):
 }
 
 export function installProgress(
-  pi: ExtensionAPI, target: string, isId: (value: unknown) => value is string,
-  isBound: (id: string) => boolean, recordedStages: (ctx: ExtensionContext, sourceId: string) => Set<string>,
-  hasResult: (ctx: ExtensionContext) => boolean,
+  pi: ExtensionAPI, targetFor: (id: string) => string | undefined, isId: (value: unknown) => value is string,
+  recordedStages: (ctx: ExtensionContext, sourceId: string) => Set<string>,
+  hasResult: (ctx: ExtensionContext, target: string) => boolean,
 ) {
   let stop: (() => void) | undefined;
   let markRecorded: ((sourceId: string, stageId: string) => void) | undefined;
@@ -100,13 +100,14 @@ export function installProgress(
   pi.on("session_start", (_event, ctx) => {
     stop?.();
     const id = ctx.sessionManager.getSessionId();
-    if (ctx.mode !== "tui" || !isId(id) || !isBound(id)) return;
+    const target = targetFor(id);
+    if (ctx.mode !== "tui" || target === undefined) return;
     const base = join(getAgentDir(), "pi-stage-activity-v1");
     if (target) {
       const file = join(base, target, `${id}.json`);
       const temp = `${file}.${process.pid}.tmp`;
-      const idlePhase = (): Phase => hasResult(ctx) ? "ready" : "waiting";
-      let phase: Phase = hasResult(ctx) ? "ready" : "starting";
+      const idlePhase = (): Phase => hasResult(ctx, target) ? "ready" : "waiting";
+      let phase: Phase = hasResult(ctx, target) ? "ready" : "starting";
       const write = () => {
         const a: Activity = { v: 1, sourceId: target, stageId: id, name: shortName(pi.getSessionName() ?? ""), phase, at: Date.now() };
         try {
@@ -188,7 +189,8 @@ export function installProgress(
   });
   pi.on("agent_settled", (_event, ctx) => {
     toolCount = 0;
-    if (setPhase) setPhase(hasResult(ctx) ? "ready" : "waiting");
+    const target = targetFor(ctx.sessionManager.getSessionId());
+    if (target) setPhase?.(hasResult(ctx, target) ? "ready" : "waiting");
   });
   pi.on("session_shutdown", () => {
     stop?.();

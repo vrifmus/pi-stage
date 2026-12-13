@@ -41,6 +41,7 @@ export function recordedStages(ctx: ExtensionContext, sourceId: string): Set<str
 export function openDelivery(
   pi: ExtensionAPI, ctx: ExtensionContext, id: string, target: string, transport: Transport,
   markRecorded: (sourceId: string, stageId: string) => void,
+  bindingReady: () => boolean,
 ) {
   let dropAck = process.env.PI_STAGE_TEST_DROP_FIRST_ACK === "1";
   let closed = false;
@@ -91,10 +92,11 @@ export function openDelivery(
     return {
       retry: !!saved,
       blocked,
-      async send(): Promise<"recorded" | "unconfirmed" | "unavailable" | "no-session" | "not-saved" | "cancelled"> {
+      async send(): Promise<"recorded" | "unconfirmed" | "unavailable" | "no-session" | "no-binding" | "not-saved" | "cancelled"> {
         if (closed || blocked || pending) return "cancelled";
         if (!sessionFile(ctx)) return "no-session";
         if (!link.ownerReady()) return "unavailable";
+        if (!bindingReady()) return "no-binding";
         // Freeze just before publishing: a missing ACK cannot prove non-delivery.
         if (!saved) pi.appendEntry(frozenType, result);
         const frozen = saved ?? ctx.sessionManager.getEntries().find((entry) => entry.type === "custom" && entry.customType === frozenType);

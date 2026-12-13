@@ -73,26 +73,26 @@ export function hasResult(ctx: ExtensionContext, target: string): boolean {
   return data?.stageId === ctx.sessionManager.getSessionId() && data.sourceId === target;
 }
 
-export function installWorkflow(pi: ExtensionAPI, isStage: boolean) {
+export function installWorkflow(pi: ExtensionAPI) {
   let active: Session | undefined;
 
-  if (isStage) {
-    pi.on("input", (event, ctx) => {
-      const s = active;
-      if (!s) return;
-      const commandApproval = s.commandApproval;
-      s.commandApproval = undefined;
-      s.approval = undefined;
-      s.ready = undefined;
-      if (event.streamingBehavior || event.images?.length || !ctx.isIdle()) return;
-      const text = event.text.trim();
-      const question = approvalQuestion(ctx);
-      if (!question) return;
-      const explicit = event.source === "interactive" && /^(?:заверши этап|да)[.!]?$/iu.test(text);
-      const command = event.source === "extension" && text === finishInput && commandApproval === question.id;
-      if (explicit || command) s.approval = { text, afterId: question.id };
-    });
+  pi.on("input", (event, ctx) => {
+    const s = active;
+    if (!s) return;
+    const commandApproval = s.commandApproval;
+    s.commandApproval = undefined;
+    s.approval = undefined;
+    s.ready = undefined;
+    if (event.streamingBehavior || event.images?.length || !ctx.isIdle()) return;
+    const text = event.text.trim();
+    const question = approvalQuestion(ctx);
+    if (!question) return;
+    const explicit = event.source === "interactive" && /^(?:заверши этап|да)[.!]?$/iu.test(text);
+    const command = event.source === "extension" && text === finishInput && commandApproval === question.id;
+    if (explicit || command) s.approval = { text, afterId: question.id };
+  });
 
+  function registerReadyTool() {
     pi.registerTool({
       name: readyTool,
       label: "Готовность итога этапа",
@@ -118,34 +118,34 @@ export function installWorkflow(pi: ExtensionAPI, isStage: boolean) {
         return { content: [{ type: "text", text: "Теперь напиши отдельным ответом полный самодостаточный итог без вызовов инструментов." }], details: undefined };
       },
     });
-
-    pi.on("agent_settled", (event, ctx) => {
-      const s = active;
-      if (!s) return;
-      const ready = s.ready;
-      s.approval = undefined;
-      s.ready = undefined;
-      if (!ready || event.aborted) return;
-      const [user, call, result, reply] = transcript(ctx).slice(-4);
-      if (user?.id !== ready.userId || call?.id !== ready.callEntryId ||
-          result?.type !== "message" || result.message.role !== "toolResult" || result.message.isError ||
-          result.message.toolName !== readyTool || result.message.toolCallId !== ready.callId) return;
-      const text = finalText(reply);
-      if (!reply || !text || !isWritten(ctx, reply)) return;
-      // Pin the completed reply, not the latest assistant message at preview time.
-      pi.appendEntry(acceptedType, { stageId: s.id, sourceId: s.target, replyId: reply.id, hash: digest(text) } satisfies Acceptance);
-      // Do not block Pi's settle notification on the user's preview choice.
-      if (ctx.mode === "tui") void openPreview(s).catch(() => {
-        if (active === s) ctx.ui.notify("pi-stage: не удалось открыть предпросмотр или завершить передачу.", "error");
-      });
-    });
   }
+
+  pi.on("agent_settled", (event, ctx) => {
+    const s = active;
+    if (!s) return;
+    const ready = s.ready;
+    s.approval = undefined;
+    s.ready = undefined;
+    if (!ready || event.aborted) return;
+    const [user, call, result, reply] = transcript(ctx).slice(-4);
+    if (user?.id !== ready.userId || call?.id !== ready.callEntryId ||
+        result?.type !== "message" || result.message.role !== "toolResult" || result.message.isError ||
+        result.message.toolName !== readyTool || result.message.toolCallId !== ready.callId) return;
+    const text = finalText(reply);
+    if (!reply || !text || !isWritten(ctx, reply)) return;
+    // Pin the completed reply, not the latest assistant message at preview time.
+    pi.appendEntry(acceptedType, { stageId: s.id, sourceId: s.target, replyId: reply.id, hash: digest(text) } satisfies Acceptance);
+    // Do not block Pi's settle notification on the user's preview choice.
+    if (ctx.mode === "tui") void openPreview(s).catch(() => {
+      if (active === s) ctx.ui.notify("pi-stage: не удалось открыть предпросмотр или завершить передачу.", "error");
+    });
+  });
 
   pi.registerCommand("stage-finish", {
     description: "Принять этап после запроса приёмки или повторно открыть актуальный итог",
     handler: async (_args, ctx) => {
       const s = active;
-      if (!s?.target || ctx.mode !== "tui") return ctx.ui.notify("pi-stage: откройте интерактивную сессию этапа с PI_STAGE_SOURCE_ID.", "warning");
+      if (!s?.target || ctx.mode !== "tui") return ctx.ui.notify("pi-stage: откройте интерактивную сессию этапа с привязкой к источнику.", "warning");
       if (s.sending || s.commandApproval) return;
       if (!ctx.isIdle()) return ctx.ui.notify("pi-stage: дождитесь окончания ответа.", "warning");
       if (currentAcceptance(ctx)) return openPreview(s);
@@ -176,6 +176,7 @@ export function installWorkflow(pi: ExtensionAPI, isStage: boolean) {
         case "cancelled": return;
         case "no-session": return ctx.ui.notify("pi-stage: откройте сохраняемую сессию этапа с историей.", "error");
         case "unavailable": return ctx.ui.notify("Исходная сессия недоступна. Если переписка не изменится, /stage-finish снова откроет итог.", "warning");
+        case "no-binding": return ctx.ui.notify("pi-stage: привязка этапа не подтверждена в его истории; итог не отправлен.", "error");
         case "not-saved": return ctx.ui.notify("pi-stage: не удалось сохранить согласованный текст; отправка не выполнена.", "error");
         case "unconfirmed": return ctx.ui.notify("Нет подтверждения записи. Если переписка не изменится, /stage-finish снова откроет итог.", "warning");
         case "recorded":
@@ -190,6 +191,7 @@ export function installWorkflow(pi: ExtensionAPI, isStage: boolean) {
   return {
     start(ctx: ExtensionContext, id: string, target: string, delivery: Delivery, afterAck?: () => Promise<void>) {
       active = { ctx, id, target, delivery, afterAck, sending: false, lifetime: new AbortController() };
+      registerReadyTool();
     },
     stop() {
       const old = active;

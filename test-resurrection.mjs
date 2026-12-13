@@ -19,7 +19,7 @@ const dir = join(root, "чаты с пробелами");
 const packageDir = fileURLToPath(new URL(".", import.meta.url));
 const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PI_|OPENAI_|ANTHROPIC_|ZELLIJ|TERM_PROGRAM|MSYSTEM|NODE_)/i.test(k)));
 Object.assign(env, { ZELLIJ_CONFIG_DIR: root, ZELLIJ_CONFIG_FILE: config, PI_CODING_AGENT_DIR: agent,
-  PI_INTERCOM_SCOPE_ID: session, NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" });
+  PI_INTERCOM_SCOPE_ID: session, PI_STAGE_TEST_DROP_FIRST_ACK: "1", NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" });
 const exec = promisify(execFile);
 const options = { cwd: root, env, timeout: 5000 };
 const z = async (...args) => (await exec("zellij", ["--config", config, ...args], options)).stdout.trim();
@@ -78,7 +78,7 @@ export default (pi) => {
   const log = (event, ctx) => {
     const manager = ctx.sessionManager, file = manager.getSessionFile();
     appendFileSync(${JSON.stringify(audit)}, JSON.stringify({event: event.type, reason: event.reason,
-      file, id: manager.getSessionId(), exists: !!file && existsSync(file), persist: manager.isPersisted(),
+      file, id: manager.getSessionId(), pid: process.pid, exists: !!file && existsSync(file), persist: manager.isPersisted(),
       pane: process.env.ZELLIJ_PANE_ID, stage: !!process.env.PI_STAGE_SOURCE_ID,
       owned: !!globalThis[Symbol.for('pi-stage/zellij-launch-v1')], argv: process.argv.slice(2)}) + '\\n');
   };
@@ -112,6 +112,7 @@ except EOFError:
   const start = (count, predicate) => until("Expected Pi lifecycle event", () => since(count, (row) => row.event === "session_start" && predicate(row)));
   const restore = async (count, row) => {
     const live = await start(count, (event) => event.reason === "startup" && event.id === row.id);
+    assert.notEqual(live.pid, row.pid);
     assert.equal(live.file, row.file);
     assert.equal(JSON.parse((await readFile(live.file, "utf8")).split("\n")[0]).id, row.id);
     assert.equal(live.argv[live.argv.indexOf("--session") + 1], row.file);
@@ -140,7 +141,12 @@ except EOFError:
   await visible(child.pane, question);
   await enter(child.pane, "/stage-finish");
   await visible(child.pane, "┌─ Итог");
-  assert((await readFile(child.file, "utf8")).includes('"customType":"pi-stage/accepted-v1"'));
+  const childEntries = (await readFile(child.file, "utf8")).trim().split(/\r?\n/).map(JSON.parse);
+  assert(childEntries.some((entry) => entry.customType === "pi-stage/accepted-v1"));
+  const bindings = childEntries.filter((entry) => entry.customType === "pi-stage/source-binding-v1");
+  assert.equal(bindings.length, 1);
+  assert.equal(bindings[0].data.stageId, child.id);
+  assert.equal(bindings[0].data.sourceId, main.id);
   await keys(child.pane, 27);
   const noSessionPane = (await action("new-pane", "--floating", "--cwd", root, "--", "cmd.exe", "/d", "/k", "pi --no-session")).replace("terminal_", "");
   const noSession = await start(0, (row) => row.pane === noSessionPane);
@@ -152,6 +158,10 @@ except EOFError:
   const histories = await Promise.all([main.file, child.file].map((file) => readFile(file, "utf8")));
   assert.equal(requests.filter((request) => request?.includes(task)).length, 1);
   await stop();
+  await until("The original Pi processes have not exited", () => [main.pid, child.pid].every((pid) => {
+    assert(Number.isSafeInteger(pid) && pid > 0);
+    try { process.kill(pid, 0); return false; } catch (error) { if (error.code === "ESRCH") return true; throw error; }
+  }));
   attach("--force-run-commands", session);
   const [mainPane, childPane] = await Promise.all([restore(before, main), restore(before, child)]);
   await Promise.all([visible(mainPane, "FIXTURE_READY"), visible(childPane, result)]);
@@ -161,10 +171,61 @@ except EOFError:
   assert.equal(requests.length, modelCount);
   assert(!(await events()).slice(before).some((row) => row.event === "session_start" && !row.persist));
   await visible(noSessionPane, "нет сохранённой истории");
-  console.log("PASS: plain pi and stage restored by name, exact JSONL/UUID; no replay, model request, delivery, or launch ownership");
+  await enter(childPane, "/stage-finish");
+  await visible(childPane, `Получатель: ${main.id}`);
+  await keys(childPane, 27);
+  await until("Preview not dismissed", async () => !(await screen(childPane)).includes("Получатель:"));
+  assert.deepEqual(await Promise.all([main.file, child.file].map((file) => readFile(file, "utf8"))), histories);
+  await enter(childPane, "/stage-finish");
+  await visible(childPane, "Передать итог");
+  await keys(childPane, 9, 13);
+  await visible(childPane, "Нет подтверждения записи");
+  const delivered = await readFile(main.file, "utf8");
+  const results = delivered.trim().split(/\r?\n/).map(JSON.parse).filter((entry) => entry.customType === "pi-stage/result-v1");
+  assert.equal(results.length, 1);
+  assert.equal(results[0].content, result);
+  assert.equal(results[0].details.stageId, child.id);
+  assert.equal(results[0].details.sourceId, main.id);
+  await enter(childPane, "/stage-finish");
+  await visible(childPane, "Повторить отправку");
+  await keys(childPane, 9, 13);
+  await visible(childPane, "Исходная сессия подтвердила запись итога.");
+  await enter(childPane, "/stage-id");
+  await visible(childPane, child.id);
+  assert(JSON.parse(await action("list-panes", "--state", "--json")).some((p) => String(p.id) === childPane && !p.exited));
+  assert.equal(await readFile(main.file, "utf8"), delivered);
+  assert.equal(requests.length, modelCount);
+  console.log("PASS: native restore: exact JSONL/UUID, no launch ownership, no send on open/Esc, explicit delivery and ACK retry without duplicate/model request, pane stays open");
+
+  const stageSwitch = (await events()).length;
+  await enter(childPane, "/fork");
+  await visible(childPane, "Fork from Message");
+  await action("write-chars", "--pane-id", `terminal_${childPane}`, "--", "ASK_APPROVAL");
+  await sleep(250);
+  await keys(childPane, 13);
+  const stageFork = await start(stageSwitch, (row) => row.reason === "fork" && row.pane === childPane);
+  assert.notEqual(stageFork.id, child.id);
+  assert((await readFile(stageFork.file, "utf8")).includes('"customType":"pi-stage/source-binding-v1"'));
+  await keys(childPane, 21); // /fork restores the selected user input into the editor.
+  await enter(childPane, "/stage-finish");
+  await visible(childPane, "откройте интерактивную сессию этапа");
+  await enter(childPane, "/new");
+  const stageNew = await start(stageSwitch, (row) => row.reason === "new" && row.pane === childPane);
+  assert.notEqual(stageNew.id, child.id);
+  assert(!stageNew.exists);
+  await enter(childPane, "/stage-finish");
+  await visible(childPane, "откройте интерактивную сессию этапа");
+  await enter(childPane, "/resume");
+  await visible(childPane, "Этап восстановления");
+  await enter(childPane, "Этап восстановления");
+  await start(stageSwitch, (row) => row.reason === "resume" && row.id === child.id);
+  await expectRegistered(child.id);
+  assert.equal(await readFile(main.file, "utf8"), delivered);
+  assert.equal(requests.length, modelCount);
+  console.log("PASS: native /fork copies the entry but not the binding; /new has no binding; /resume returns to the original UUID");
 
   await enter(mainPane, "/new");
-  const fresh = await start(before, (row) => row.reason === "new");
+  const fresh = await start(before, (row) => row.reason === "new" && row.pane === mainPane);
   assert(!fresh.exists && fresh.id !== main.id);
   await expectAbsent(main.id);
   await enter(mainPane, "/resume");
@@ -175,7 +236,7 @@ except EOFError:
   await enter(mainPane, "/fork");
   await visible(mainPane, "Fork from Message");
   await keys(mainPane, 13);
-  const fork = await start(before, (row) => row.reason === "fork");
+  const fork = await start(before, (row) => row.reason === "fork" && row.pane === mainPane);
   assert.notEqual(fork.id, main.id);
   await expectAbsent(main.id);
   assert(fork.exists, "Fork before the latest message should include the preceding conversation");
@@ -183,7 +244,7 @@ except EOFError:
   // /fork puts the selected single-line user message back in the editor.
   await keys(mainPane, 21);
   await enter(mainPane, "/new");
-  const unsaved = await start(before, (row) => row.reason === "new" && row.id !== fresh.id);
+  const unsaved = await start(before, (row) => row.reason === "new" && row.pane === mainPane && row.id !== fresh.id);
   assert(!unsaved.exists);
   await expectAbsent(fork.id);
   await enter(mainPane, "/stage-id");
