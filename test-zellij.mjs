@@ -152,8 +152,11 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   await visible(parent, "Укажите короткое имя");
   assert.deepEqual(await paneIdentities(), before, "A control character in the title created a pane");
 
+  const menuHelp = "↑↓ Navigate · Enter Select · Esc Cancel";
   await enter(parent, "LAUNCH_FIXTURE_CANCEL");
-  await visible(parent, "Как открыть чат этапа в Zellij?");
+  await visible(parent, "┌─ Как открыть чат этапа в Zellij?");
+  await visible(parent, "│ › Авто");
+  await visible(parent, menuHelp);
   await keys(parent, 27);
   await visible(parent, "отменён");
   assert.deepEqual(await paneIdentities(), before, "Cancellation changed the panes");
@@ -163,7 +166,12 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   await enter(parent, "LAUNCH_FIXTURE_CANCEL_INPUT");
   await visible(parent, "Как открыть чат этапа в Zellij?");
   await keys(parent, 13);
+  await visible(parent, "┌─ Перевести ввод в чат этапа?");
+  await visible(parent, "Zellij может сменить фокус");
+  await visible(parent, "панели.");
+  await visible(parent, "│ › Открыть и перейти");
   await visible(parent, "Открыть в фоне");
+  await visible(parent, menuHelp);
   await keys(parent, 27);
   await until("Второй выбор не отменён", async () => (await records(source)).filter(
     (entry) => entry.message?.toolName === "stage_open" && entry.message.details?.status === "cancelled").length === 2);

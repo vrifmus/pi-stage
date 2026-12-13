@@ -8,23 +8,25 @@ function canReadFocus(tui: TUI): tui is TUI & { getFocusedComponent(): Component
 
 type PreviewOptions<T extends string> = {
   title: string;
-  text: string;
+  text?: string;
   notes?: string[];
+  help?: string;
   warning?: string;
   actions: { value: T; label: string }[];
   copyText?: (text: string) => Promise<void>;
 };
 
 export function showPreview<T extends string>(ctx: ExtensionContext, options: PreviewOptions<T>, signal?: AbortSignal) {
-  const { title, text, notes = [], warning, copyText } = options;
+  const { title, text, notes = [], help, warning, copyText } = options;
+  const hasText = text !== undefined;
   // Render the literal source, not a Markdown projection that could hide parts of it.
-  const lines = text.split(/\r?\n/).map((line) => replaceControlCharacters(line.replaceAll("\t", "    ")));
+  const lines = (text ?? "").split(/\r?\n/).map((line) => replaceControlCharacters(line.replaceAll("\t", "    ")));
   const widget = "pi-stage-preview";
   if (signal?.aborted) return Promise.resolve(undefined);
   return new Promise<T | undefined>((resolve) => {
     ctx.ui.setWidget(widget, (tui, theme) => {
       let offset = 0, last = 0, page = 1, selected = 0, widthCache = 0;
-      let wrapped: string[] = [], contextLines: string[] = [], actionLines: string[][] = [];
+      let wrapped: string[] = [], contextLines: string[] = [], helpLines: string[] = [], actionLines: string[][] = [];
       let shown = false, disposed = false;
       let copyStatus = "";
       const actions = [...options.actions, ...(copyText ? [{ label: "Скопировать итог", value: undefined }] : [])];
@@ -35,7 +37,7 @@ export function showPreview<T extends string>(ctx: ExtensionContext, options: Pr
         ctx.ui.setWidget(widget, undefined);
       }
       async function copy() {
-        if (!copyText || copyStatus === "Копирую…") return;
+        if (!copyText || text === undefined || copyStatus === "Копирую…") return;
         copyStatus = "Копирую…";
         tui.requestRender();
         try {
@@ -78,11 +80,14 @@ export function showPreview<T extends string>(ctx: ExtensionContext, options: Pr
           if (widthCache !== width) {
             wrapped = lines.flatMap((line) => wrapTextWithAnsi(line, inner));
             contextLines = notes.flatMap((line) => wrapTextWithAnsi(line, inner));
+            helpLines = help ? wrapTextWithAnsi(help, inner) : [];
             actionLines = actions.map(({ label }) => wrapTextWithAnsi(label, inner - 2));
             widthCache = width;
           }
-          const chrome = 5 + contextLines.length + actionLines.reduce((sum, lines) => sum + lines.length, 0);
-          shown = chrome + 1 <= tui.terminal.rows - 3;
+          const hasContext = hasText || contextLines.length > 0;
+          const chrome = 2 + Number(hasText) + Number(hasContext) + Math.max(1, helpLines.length) +
+            contextLines.length + actionLines.reduce((sum, lines) => sum + lines.length, 0);
+          shown = chrome + Number(hasText) <= tui.terminal.rows - 3;
           if (!shown) return [truncateToWidth("Увеличьте окно · Esc", width)];
           page = Math.max(1, Math.floor(tui.terminal.rows * 0.6) + 1 - chrome);
           last = Math.max(0, wrapped.length - page);
@@ -92,17 +97,19 @@ export function showPreview<T extends string>(ctx: ExtensionContext, options: Pr
             const clipped = truncateToWidth(s, inner, "");
             return `${border("│")} ${clipped}${" ".repeat(inner - visibleWidth(clipped))} ${border("│")}`;
           };
+          const heading = truncateToWidth(title, width - 5);
           return [
-            border(`┌─ ${title} ${"─".repeat(width - visibleWidth(title) - 5)}┐`),
-            ...wrapped.slice(offset, offset + page).map(row),
+            border(`┌─ ${heading} ${"─".repeat(width - visibleWidth(heading) - 5)}┐`),
+            ...(hasText ? wrapped.slice(offset, offset + page).map(row) : []),
             ...contextLines.map((line) => row(theme.fg("dim", line))),
-            row(theme.fg("dim", `PgUp/PgDn: ${offset + 1}–${Math.min(offset + page, wrapped.length)} / ${wrapped.length}`)),
-            border(`├${"─".repeat(width - 2)}┤`),
+            ...(hasText ? [row(theme.fg("dim", `PgUp/PgDn: ${offset + 1}–${Math.min(offset + page, wrapped.length)} / ${wrapped.length}`))] : []),
+            ...(hasContext ? [border(`├${"─".repeat(width - 2)}┤`)] : []),
             ...actionLines.flatMap((lines, i) => lines.map((line, j) => {
               const selectedLine = `${selected === i && j === 0 ? "› " : "  "}${line}`;
               return row(selected === i ? theme.fg("accent", selectedLine) : selectedLine);
             })),
-            row(theme.fg(warning ? "warning" : "dim", copyStatus || warning || "↑↓ выбор · Enter · Esc")),
+            ...(helpLines.length ? helpLines.map((line) => row(theme.fg("dim", line))) :
+              [row(theme.fg(warning ? "warning" : "dim", copyStatus || warning || "↑↓ выбор · Enter · Esc"))]),
             border(`└${"─".repeat(width - 2)}┘`),
           ];
         },

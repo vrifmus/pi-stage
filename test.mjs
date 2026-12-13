@@ -95,7 +95,7 @@ function checkProgressRender(render, visibleWidth, stripVTControlCharacters) {
   assert.deepEqual(render([row], 0, 3, theme), []);
 }
 
-async function checkPreviewFocus(preview) {
+async function checkPreviewFocus(preview, showPreview, visibleWidth) {
   for (const mode of ["missing", "non-callable", "restored", "changed", "none"]) {
     const editor = {}, neighbor = {};
     let focus = mode === "none" ? null : editor;
@@ -135,6 +135,39 @@ async function checkPreviewFocus(preview) {
       assert.equal(widget, undefined);
     }
     assert.equal(changes.length, onlyInput ? 0 : mode === "changed" ? 4 : 8);
+  }
+
+  let widget, listener;
+  const ctx = { ui: {
+    setWidget(_key, factory) {
+      widget?.dispose();
+      widget = factory?.({ terminal: { rows: 16 }, requestRender() {} }, { fg: (_color, text) => text });
+    },
+    onTerminalInput(fn) { listener = fn; return () => { listener = undefined; }; },
+  } };
+  for (const [title, notes, labels, key, expected] of [
+    ["Как открыть чат этапа в Zellij?", [], ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"], "\x1b", undefined],
+    ["Перевести ввод в чат этапа?", ["Zellij может сменить фокус при создании панели."], ["Открыть и перейти", "Открыть в фоне"], "\r", "Открыть в фоне"],
+  ]) {
+    const help = "↑↓ Navigate · Enter Select · Esc Cancel";
+    const result = showPreview(ctx, { title, notes, help, actions: labels.map((label) => ({ label, value: label })) });
+    const frame = widget.render(24);
+    assert.match(frame[0], /^┌─ /u);
+    assert.match(frame.at(-1), /^└─+┘$/u);
+    assert.ok(frame.every((line) => visibleWidth(line) === 24));
+    const inner = frame.slice(1, -1).map((line) => line.slice(1, -1).trim()).join(" ");
+    assert.ok(inner.includes(`› ${labels[0]}`));
+    assert.ok(inner.includes(help));
+    assert.doesNotMatch(inner, /PgUp\/PgDn/);
+    if (notes.length) {
+      assert.ok(inner.includes(notes[0]));
+      listener("\t");
+      assert.match(widget.render(24).join("\n"), /› Открыть в фоне/u);
+    }
+    listener(key);
+    assert.equal(await result, expected);
+    assert.equal(widget, undefined);
+    assert.equal(listener, undefined);
   }
 }
 
@@ -263,7 +296,7 @@ await writeFile(audit, `import assert from "node:assert/strict";
 import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { render } from ${JSON.stringify(fileURLToPath(new URL("./progress.ts", import.meta.url)).replaceAll("\\", "/"))};
-import { preview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
+import { preview, showPreview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
 ${checkProgressRender.toString()}
 ${checkPreviewFocus.toString()}
 import { installPlan } from ${JSON.stringify(fileURLToPath(new URL("./plan.ts", import.meta.url)).replaceAll("\\", "/"))};
@@ -281,7 +314,7 @@ export default (pi) => {
   pi.registerCommand('test-progress-render', { description: 'Check progress rendering and preview focus', handler: async (_args, ctx) => {
     try {
       checkProgressRender(render, visibleWidth, stripVTControlCharacters);
-      await checkPreviewFocus(preview);
+      await checkPreviewFocus(preview, showPreview, visibleWidth);
       ctx.ui.notify('PROGRESS_RENDER: OK', 'info');
     } catch (error) {
       ctx.ui.notify('PROGRESS_RENDER: ' + error.message, 'error');

@@ -6,10 +6,13 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { showPreview } from "./preview.ts";
 import { focusStage, observeSource } from "./zellij-focus.ts";
 
 const placements = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"] as const;
 const openModes = ["Открыть и перейти", "Открыть в фоне"] as const;
+const menuHelp = "↑↓ Navigate · Enter Select · Esc Cancel";
+const menuActions = <T extends string>(labels: readonly T[]) => labels.map((label) => ({ label, value: label }));
 const ownership = Symbol.for("pi-stage/zellij-launch-v1");
 type OwnedPane = { session: string; pane: string; stageId: string; sourceId: string };
 const paneId = (id: string | undefined) => id && /^(?:terminal_)?\d+$/.test(id) ? `terminal_${id.replace(/^terminal_/, "")}` : undefined;
@@ -93,10 +96,15 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       if (reason || !session || !parent) return report(`${reason ?? "Исходная панель недоступна."} Другой режим не выбран.`, "unavailable");
       try { observed = observeSource(session, parent, signal); }
       catch { /* Missing focus observation must not prevent launch. */ }
-      const selected = await ctx.ui.select("Как открыть чат этапа в Zellij?", [...placements], { signal });
-      if (signal?.aborted || !selected || !placements.some((item) => item === selected) || !valid(ctx)) return cancelled();
-      const mode = await ctx.ui.select("Перевести ввод в чат этапа? Zellij может сменить фокус при создании панели.", [...openModes], { signal });
-      if (signal?.aborted || !openModes.some((item) => item === mode) || !valid(ctx)) return cancelled();
+      const selected = await showPreview(ctx, {
+        title: "Как открыть чат этапа в Zellij?", actions: menuActions(placements), help: menuHelp,
+      }, signal);
+      if (signal?.aborted || !selected || !valid(ctx)) return cancelled();
+      const mode = await showPreview(ctx, {
+        title: "Перевести ввод в чат этапа?", actions: menuActions(openModes), help: menuHelp,
+        notes: ["Zellij может сменить фокус при создании панели."],
+      }, signal);
+      if (signal?.aborted || !mode || !valid(ctx)) return cancelled();
       if (mode === openModes[1]) {
         observed?.stop();
         observed = undefined;
