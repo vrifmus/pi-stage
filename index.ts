@@ -5,12 +5,14 @@ import { installPlan } from "./plan.ts";
 import { installProgress } from "./progress.ts";
 import { isId, sessionFile } from "./session-history.ts";
 import { hasResult, installWorkflow } from "./workflow.ts";
+import { installResurrection } from "./zellij-resurrection.ts";
 import { closeAfterAck, installLauncher, ownedPane } from "./zellij.ts";
 
 const launchKey = Symbol.for("pi-stage/launch-session");
 const processBinding = globalThis as typeof globalThis & { [launchKey]?: string };
 
 export default function (pi: ExtensionAPI) {
+  installResurrection(pi);
   const target = process.env.PI_STAGE_SOURCE_ID?.trim() || "";
   const isBound = (id: string) => !target || processBinding[launchKey] === id;
   const transport = intercomTransport(pi);
