@@ -1,9 +1,9 @@
-// Native Windows/Zellij integration. No attached client, real ConPTY panes, synthetic provider.
+// Native Windows/Zellij integration with real ConPTY panes and a synthetic provider.
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,17 +11,21 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-const [cliArg, ptyArg] = process.argv.slice(2);
-if (!cliArg || process.platform !== "win32") throw new Error("Usage on Windows: node test-zellij.mjs <Pi 1.9.0 cli.js> [directory containing pywinpty]");
+const [cliArg, ptyArg, placementArg] = process.argv.slice(2);
+const ptyPackages = ptyArg && ptyArg !== "-" ? resolve(ptyArg) : undefined;
+const placement = placementArg ?? (ptyPackages ? "tab" : "split");
+const placementIndex = { auto: 0, stack: 1, right: 2, split: 3, tab: 4 }[placement];
+if (!cliArg || process.platform !== "win32" || !Number.isInteger(placementIndex) || (!ptyPackages && placement === "tab")) {
+  throw new Error("Usage on Windows: node test-zellij.mjs <Pi cli.js> [pywinpty directory or - [auto|stack|right|split|tab]]");
+}
 const cli = resolve(cliArg);
-const ptyPackages = ptyArg && resolve(ptyArg);
 const root = await mkdtemp(join(tmpdir(), "pi-stage-native-"));
 const session = `pi-stage-native-${randomUUID()}`;
 const agent = join(root, "agent"), config = join(root, "config.kdl"), audit = join(root, "audit.ts");
-const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl");
+const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl"), render = join(root, "render.vt");
 const stagePackage = fileURLToPath(new URL(".", import.meta.url));
 const sourceId = randomUUID(), decoyId = randomUUID();
-const title = 'Этап & $(fixture) "тест"';
+const title = `${placement === "stack" || placement === "tab" ? "-" : ""}Этап & $(fixture) "тест"`;
 const task = '@literal.md\n--resume\nЦель: только синтетическое задание & $(fixture) "тест".\nГраницы: без рабочих чатов.\nПроверки: покажи результат и спроси о приёмке. После неё вызови stage_ready и выдай отдельный итог. Передачу пользователь выбирает отдельно.';
 const resultText = "Полный синтетический итог из настоящей панели.";
 const question = "Можно завершить этап?";
@@ -59,7 +63,9 @@ const server = createServer(async (req, res) => {
   const input = typeof content === "string" ? content : content?.map((part) => part.text ?? "").join("\n") ?? "";
   const hasToolResult = messages.at(-1)?.role === "tool";
   let tool;
-  if (!hasToolResult && input?.includes('LAUNCH_FIXTURE')) tool = ['stage_open', { name: title, task }];
+  if (!hasToolResult && input?.includes('LAUNCH_FIXTURE')) {
+    tool = ['stage_open', { name: input.includes('INVALID_TITLE') ? `${title}\x1b[31m` : title, task }];
+  }
   if (!hasToolResult && input?.includes('PLAN_FIXTURE')) tool = ['stage_plan', { name: title, task }];
   const approved = /^(?:Заверши этап|\/stage-finish)$/.test(input.trim());
   if (!tool && !hasToolResult && approved) tool = ['stage_ready', {}];
@@ -113,12 +119,13 @@ export default (pi) => {
     const driver = `import sys
 sys.path.insert(0, sys.argv[1])
 from winpty import PtyProcess
-p = PtyProcess.spawn(sys.argv[2:], dimensions=(42, 140))
-try:
-    while p.isalive(): p.read()
-except EOFError:
-    pass`;
-    native = spawn("python", ["-c", driver, ptyPackages, zellijExe, ...start], options);
+p = PtyProcess.spawn(sys.argv[3:], dimensions=(42, 140))
+with open(sys.argv[2], 'wb', buffering=0) as capture:
+    try:
+        while p.isalive(): capture.write(p.read().encode('utf-8'))
+    except EOFError:
+        pass`;
+    native = spawn("python", ["-B", "-c", driver, ptyPackages, render, zellijExe, ...start], options);
   } else native = spawn("zellij", start, options);
   native.on("error", () => {});
   native.unref();
@@ -140,6 +147,11 @@ except EOFError:
   })));
   await visible(parent, "FIXTURE_READY");
   const before = await paneIdentities();
+  await sleep(250);
+  await enter(parent, "LAUNCH_FIXTURE_INVALID_TITLE");
+  await visible(parent, "Укажите короткое имя");
+  assert.deepEqual(await paneIdentities(), before, "A control character in the title created a pane");
+
   await enter(parent, "LAUNCH_FIXTURE_CANCEL");
   await visible(parent, "Как открыть чат этапа в Zellij?");
   await keys(parent, 27);
@@ -233,10 +245,11 @@ except EOFError:
   await pickPlan(2);
   await visible(parent, "Как открыть чат этапа в Zellij?");
   // Auto, Stack, Right split, Lower split, Tab.
-  for (let i = 0; i < (ptyPackages ? 4 : 3); i++) await keys(parent, 27, 91, 66);
+  for (let i = 0; i < placementIndex; i++) await keys(parent, 27, 91, 66);
   await keys(parent, 13);
   await visible(parent, "Открыть и перейти");
-  if (ptyPackages) await keys(parent, 27, 91, 66); // Background tab; headless split requests focus without a client.
+  if (placement === "tab") await keys(parent, 27, 91, 66); // Open the tab in the background.
+  let renderStart = ptyPackages ? (await stat(render)).size : 0;
   await keys(parent, 13);
   const stageFile = await until("Pi не записал новую историю этапа", async () => {
     const file = (await readdir(root)).find((f) => f.endsWith(".jsonl") && !["source.jsonl", "decoy.jsonl"].includes(f));
@@ -274,13 +287,40 @@ except EOFError:
     } else assert.ok(!names.includes("stage_plan"));
   }
   console.log("PASS: манифест загрузил оба скилла по одному разу, инструменты соответствуют роли сессии");
-  const child = await until("Автоматическая панель не найдена", async () => {
-    const rows = JSON.parse(await panes());
-    const candidate = rows.find((row) => row.title === "pi-stage" && !row.is_plugin) ?? rows.find((row) => row.id !== undefined && !row.is_plugin && ![parent, extra, manual].includes(`terminal_${row.id}`));
-    if (candidate) return `terminal_${candidate.id}`;
-  });
-  assert.ok(![parent, extra, manual].includes(child));
+  const rows = JSON.parse(await panes());
+  const added = rows.filter((row) => !row.is_plugin && !before.includes(`${row.tab_id}:${row.id}:${row.is_plugin}`));
+  assert.equal(added.length, 1);
+  const [childRow] = added;
+  const child = `terminal_${childRow.id}`;
   await visible(child, "FIXTURE_READY");
+  await until("Zellij не сохранил имя панели", async () =>
+    JSON.parse(await panes()).find((row) => !row.is_plugin && row.id === childRow.id)?.title === title);
+  if (placement === "tab") {
+    assert.notEqual(childRow.tab_id, rows.find((row) => !row.is_plugin && `terminal_${row.id}` === parent).tab_id);
+    const childTab = await until("Zellij не сохранил имя вкладки", async () =>
+      JSON.parse(await action("list-tabs", "--json")).find((tab) => tab.tab_id === childRow.tab_id && tab.name === title));
+    // Expose the new tab bar explicitly; this is not a test of automatic focus.
+    renderStart = (await stat(render)).size;
+    await action("go-to-tab", String(childTab.position + 1));
+  }
+  if (ptyPackages) {
+    await until(`Заголовок ${placement} не отрисован клиентом Zellij`, async () => {
+      const vt = (await readFile(render)).subarray(renderStart).toString("utf8");
+      // Ignore OSC window titles. Match a tab on row 1, or a label inside a pane frame.
+      const output = vt.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+      const plain = (s) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+      const runs = output.matchAll(/\x1b\[([\d;]*)[Hf]([\s\S]*?)(?=\x1b\[[\d;]*[Hf]|$)/g);
+      const frameRow = childRow.pane_y + 1;
+      for (const [, cursor, run] of runs) {
+        const row = Number(cursor.split(";")[0] || 1);
+        // A collapsed member can take the row immediately above the expanded stack frame.
+        const header = placement === "tab" ? row === 1 : row === frameRow || (placement === "stack" && row === frameRow + 1);
+        if (header && plain(run).includes(title)) return true;
+      }
+      return false;
+    });
+  }
+  console.log(`PASS: заголовок ${placement} совпал в Zellij${ptyPackages ? " и в выводе клиента" : ""}`);
   await enter(child, '/stage-finish');
   await visible(child, 'Сначала дождитесь вопроса');
   assert.ok(!(await screen(child)).includes('┌─ Итог'));
@@ -291,7 +331,7 @@ except EOFError:
   await visible(child, "│ Полный синтетический итог");
   await keys(child, 27);
   assert.equal((await results()).length, 0);
-  console.log(`PASS: новая интерактивная панель (${ptyPackages ? "вкладка" : "сплит снизу"}), отдельное имя и задание без истории; Esc без передачи`);
+  console.log(`PASS: новая интерактивная панель (${placement}), отдельное имя и задание без истории; Esc без передачи`);
 
   async function send() { await enter(child, "/stage-finish"); await visible(child, "┌─ Итог"); await keys(child, 9); await keys(child, 13); }
   const callsBeforeSend = fixtureRequests.length;

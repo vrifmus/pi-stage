@@ -113,9 +113,10 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       const command = ["--", process.execPath, wrapper, file];
       const tab = selected === placements[4];
       const direction = selected === placements[2] ? ["--direction", "right"] : selected === placements[3] ? ["--direction", "down"] : [];
+      const nameArgs = name.startsWith("-") ? [] : ["--name", name];
       const layout = tab
-        ? ["new-tab", "--no-focus", "--name", "pi-stage"]
-        : ["new-pane", "--no-focus", "--near-current-pane", "--name", "pi-stage", ...(selected === placements[1] ? ["--stacked"] : direction)];
+        ? ["new-tab", "--no-focus", ...nameArgs]
+        : ["new-pane", "--no-focus", "--near-current-pane", ...nameArgs, ...(selected === placements[1] ? ["--stacked"] : direction)];
       const client = observed?.client;
       const result = await pi.exec("zellij", ["--session", session, "action", ...layout, "--cwd", ctx.cwd, ...command], { timeout: 5000 });
       const id = result.stdout.trim();
@@ -134,6 +135,12 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       if (observed) {
         void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal);
         observed = undefined; // Focus owns the observation and never gates launch.
+      }
+      // Pin the confirmed pane title independently of the tab name or terminal title.
+      void pi.exec("zellij", ["--session", session, "action", "rename-pane", "--pane-id", pane, "--", name], { timeout: 5000 }).catch(() => {});
+      // A leading dash cannot be passed as a separate --name value.
+      if (tab && !nameArgs.length) {
+        void pi.exec("zellij", ["--session", session, "action", "rename-tab", "--tab-id", id, "--", name], { timeout: 5000 }).catch(() => {});
       }
       const pending = directory;
       setTimeout(() => { void rm(pending, { recursive: true, force: true }).catch(() => {}); }, 30_000).unref();
