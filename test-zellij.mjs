@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -347,9 +347,32 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   await send();
   const [delivered] = await until("Основной Pi не записал результат", async () => { const entries = await results(); if (entries.length) return entries; });
   assert.equal(delivered.content, resultText);
-  const heartbeat = join(agent, "pi-stage-activity-v1", sourceId, `${delivered.details.stageId}.json`);
+  const heartbeat = join(agent, "tmp", "pi-stage-activity", sourceId, `${delivered.details.stageId}.json`);
   await until("После записи итога виджет не исчез", async () => !(await screen(parent)).includes("┌─ Этапы"));
-  assert.equal(JSON.parse(await readFile(heartbeat, "utf8")).stageId, delivered.details.stageId);
+  const readHeartbeat = async () => JSON.parse(await readFile(heartbeat, "utf8"));
+  const hiddenAt = (await readHeartbeat()).at;
+  await until("Heartbeat не обновился после скрытия виджета", async () => {
+    const activity = await readHeartbeat();
+    assert.equal(activity.stageId, delivered.details.stageId);
+    return activity.at > hiddenAt;
+  });
+  // A new visible row proves the widget polled after the completed stage published again.
+  const probeId = randomUUID();
+  const probeName = "PollCheck";
+  const probeFile = join(agent, "tmp", "pi-stage-activity", sourceId, `${probeId}.json`);
+  await writeFile(probeFile, JSON.stringify({
+    v: 1, sourceId, stageId: probeId, name: probeName, phase: "waiting", at: Date.now(),
+  }));
+  try {
+    const frame = await until("Виджет не показал контрольный heartbeat", async () => {
+      const output = await screen(parent);
+      return output.includes(`● ${probeName}`) ? output : false;
+    });
+    assert.equal((frame.match(/│\s*● /g) ?? []).length, 1, "A fresh heartbeat revived the completed stage");
+  } finally {
+    await unlink(probeFile);
+  }
+  await until("После удаления контрольного heartbeat виджет не исчез", async () => !(await screen(parent)).includes("┌─ Этапы"));
   await writeFile(join(root, "foreign.json"), JSON.stringify(delivered.details));
   await enter(manual, "/fixture-foreign-ack");
   await visible(manual, "FOREIGN_SENT");

@@ -1,6 +1,7 @@
 // Widget layout inspired by pi-interactive-subagents.
-import { closeSync, mkdirSync, openSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { closeSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync, type Stats } from "node:fs";
+import { join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
@@ -10,6 +11,7 @@ const heartbeatMs = 2_000;
 const pollMs = 750;
 const staleMs = 8_000;
 const expireMs = 30_000;
+const retentionMs = 24 * 60 * 60 * 1_000;
 const maxBytes = 1024;
 const maxRows = 5;
 
@@ -36,7 +38,7 @@ function remove(path: string) {
   try { unlinkSync(path); } catch { /* Missing or inaccessible. */ }
 }
 
-function readActivity(path: string, sourceId: string, stageId: string, now: number): Row | undefined {
+function readActivity(path: string, sourceId: string, stageId: string, exact = false): Activity | undefined {
   try {
     const fd = openSync(path, "r");
     const buffer = Buffer.alloc(maxBytes + 1);
@@ -46,14 +48,80 @@ function readActivity(path: string, sourceId: string, stageId: string, now: numb
     const a = JSON.parse(buffer.toString("utf8", 0, bytes)) as Partial<Omit<Activity, "phase">> & { phase?: unknown };
     if (a?.v !== 1 || a.sourceId !== sourceId || a.stageId !== stageId ||
         typeof a.name !== "string" || typeof a.at !== "number" || !Number.isSafeInteger(a.at) ||
-        typeof a.phase !== "string" || a.phase === "stale" || !Object.hasOwn(labels, a.phase)) return;
-    const age = now - a.at;
-    if (age < -heartbeatMs || age >= expireMs) return;
-    return { name: shortName(a.name), phase: age >= staleMs ? "stale" : a.phase as Phase };
+        typeof a.phase !== "string" || a.phase === "stale" || !Object.hasOwn(labels, a.phase) ||
+        (exact && Object.keys(a).length !== 6)) return;
+    return { v: 1, sourceId, stageId, name: a.name, phase: a.phase as Phase, at: a.at };
   } catch {
     // Removed during polling, malformed or inaccessible: never keep an active badge.
     return undefined;
   }
+}
+
+function sameEntry(a: Stats, b: Stats) {
+  return a.dev === b.dev && a.ino === b.ino;
+}
+
+function plainDirectory(path: string, create = false) {
+  if (create && !lstatSync(path, { throwIfNoEntry: false })) {
+    try { mkdirSync(path, { mode: 0o700 }); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+  }
+  const entry = lstatSync(path);
+  return entry.isDirectory() ? entry : undefined;
+}
+
+function cleanActivity(tmp: string, base: string, isId: (value: unknown) => value is string) {
+  const cutoff = Date.now() - retentionMs;
+  try {
+    const tmpEntry = plainDirectory(tmp);
+    if (!tmpEntry) return;
+    const root = plainDirectory(base);
+    if (!root) return;
+    const currentRoot = () => {
+      const ancestor = plainDirectory(tmp);
+      return ancestor && sameEntry(tmpEntry, ancestor) ? plainDirectory(base) : undefined;
+    };
+    for (const folder of readdirSync(base, { withFileTypes: true })) {
+      if (!folder.isDirectory() || !isId(folder.name)) continue;
+      const dir = join(base, folder.name);
+      try {
+        const checkedRoot = currentRoot();
+        if (!checkedRoot || !sameEntry(root, checkedRoot)) break;
+        const parent = plainDirectory(dir);
+        if (!parent) continue;
+        const sameFolder = () => {
+          const checkedRoot = currentRoot();
+          if (!checkedRoot || !sameEntry(root, checkedRoot)) return false;
+          const checkedParent = plainDirectory(dir);
+          return checkedParent && sameEntry(parent, checkedParent);
+        };
+        let removed = false;
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+          if (!entry.isFile()) continue;
+          const match = /^([^.]+)\.json(?:\.[1-9]\d*(?:\.([^.]+))?\.tmp)?$/.exec(entry.name);
+          const stageId = match?.[1], nonce = match?.[2];
+          if (match?.[0] !== entry.name || !isId(stageId) || stageId === folder.name ||
+              (nonce !== undefined && !isId(nonce))) continue;
+          const file = join(dir, entry.name);
+          try {
+            if (!sameFolder()) break;
+            const before = lstatSync(file);
+            if (!before.isFile() || before.nlink !== 1 || before.mtimeMs >= cutoff) continue;
+            const activity = readActivity(file, folder.name, stageId, true);
+            if (!activity || activity.at >= cutoff) continue;
+            if (!sameFolder()) break;
+            const after = lstatSync(file);
+            // A heartbeat can atomically replace this path while it is being inspected.
+            if (after.isFile() && after.nlink === 1 && sameEntry(before, after) && before.mtimeMs === after.mtimeMs) {
+              unlinkSync(file);
+              removed = true;
+            }
+          } catch { /* Missing or inaccessible. */ }
+        }
+        if (removed && sameFolder()) rmdirSync(dir);
+      } catch { /* Missing, inaccessible or not empty. */ }
+    }
+  } catch { /* No accessible activity directory. */ }
 }
 
 export function render(rows: Row[], extra: number, width: number, theme: Theme): string[] {
@@ -97,24 +165,35 @@ export function installProgress(
   let refreshName: (() => void) | undefined;
   let toolCount = 0;
 
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     stop?.();
+    if (ctx.mode !== "tui") return;
+    const tmp = join(getAgentDir(), "tmp");
+    const base = join(tmp, "pi-stage-activity");
+    if (event.reason === "startup") cleanActivity(tmp, base, isId);
     const id = ctx.sessionManager.getSessionId();
     const target = targetFor(id);
-    if (ctx.mode !== "tui" || target === undefined) return;
-    const base = join(getAgentDir(), "pi-stage-activity-v1");
+    if (target === undefined) return;
+    const dir = join(base, target || id);
+    const directory = (create = false) => plainDirectory(tmp, create) && plainDirectory(base, create) && plainDirectory(dir, create);
     if (target) {
-      const file = join(base, target, `${id}.json`);
-      const temp = `${file}.${process.pid}.tmp`;
+      const file = join(dir, `${id}.json`);
+      let published = false;
       const idlePhase = (): Phase => hasResult(ctx, target) ? "ready" : "waiting";
       let phase: Phase = hasResult(ctx, target) ? "ready" : "starting";
       const write = () => {
         const a: Activity = { v: 1, sourceId: target, stageId: id, name: shortName(pi.getSessionName() ?? ""), phase, at: Date.now() };
         try {
-          mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
-          writeFileSync(temp, JSON.stringify(a), { mode: 0o600 });
-          renameSync(temp, file);
-        } catch { remove(temp); }
+          if (!directory(true)) return;
+          // Never open a pre-existing temp file, even if a PID has been reused.
+          const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+          const fd = openSync(temp, "wx", 0o600);
+          try {
+            try { writeFileSync(fd, JSON.stringify(a)); } finally { closeSync(fd); }
+            renameSync(temp, file);
+            published = true;
+          } catch { remove(temp); }
+        } catch { /* Missing or inaccessible activity directory. */ }
       };
       write();
       const timer = setInterval(() => {
@@ -129,27 +208,31 @@ export function installProgress(
       refreshName = write;
       stop = () => {
         clearInterval(timer);
-        remove(file);
-        remove(temp);
+        if (published) {
+          try { if (directory()) remove(file); } catch { /* Missing or inaccessible. */ }
+        }
         refreshName = setPhase = undefined;
         toolCount = 0;
       };
       return;
     }
 
-    const dir = join(base, id);
     const completed = recordedStages(ctx, id);
     let previous = "";
     const poll = () => {
       const rows: Row[] = [];
       const now = Date.now();
       try {
-        for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+        const entries = directory() ? readdirSync(dir, { withFileTypes: true }) : [];
+        for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
           if (!entry.isFile() || !entry.name.endsWith(".json")) continue;
           const stageId = entry.name.slice(0, -5);
           if (!isId(stageId) || stageId === id || completed.has(stageId)) continue;
-          const row = readActivity(join(dir, entry.name), id, stageId, now);
-          if (row) rows.push(row);
+          const activity = readActivity(join(dir, entry.name), id, stageId);
+          if (!activity) continue;
+          const age = now - activity.at;
+          if (age < -heartbeatMs || age >= expireMs) continue;
+          rows.push({ name: shortName(activity.name), phase: age >= staleMs ? "stale" : activity.phase });
         }
       } catch {
         // No accessible directory yet; keep polling for independently opened stages.

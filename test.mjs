@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { link, mkdtemp, mkdir, readdir, readFile, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -335,7 +335,9 @@ export default (pi) => {
     if (toolName === 'stage_ready') await new Promise((resolve) => setTimeout(resolve, 1250));
   });
   pi.on('session_start', (event, ctx) => {
-    if (event.reason === 'startup' && process.env.PI_STAGE_FIXTURE_COLUMNS) ctx.ui.setEditorText('EDITOR_MARKER');
+    if (event.reason !== 'startup') return;
+    if (process.env.PI_STAGE_FIXTURE_COLUMNS) ctx.ui.setEditorText('EDITOR_MARKER');
+    process.stderr.write('TEST_SESSION_STARTED ' + ctx.sessionManager.getSessionId() + '\\n');
   });
   pi.on('agent_settled', (event, ctx) => ctx.ui.notify(event.aborted ? 'TEST_SETTLED_ABORTED' : 'TEST_SETTLED', 'info'));
 };\n`);
@@ -400,12 +402,11 @@ async function start(name, source, dropAck = false, responses = [], { stageName,
       assert.fail(`${name}: ожидаемый фрагмент не получен: ${JSON.stringify(text)}`);
     },
   };
+  // Match the startup UUID outside the incremental TUI output.
+  await terminal.expect(`TEST_SESSION_STARTED ${newSessionId ?? ids[name]}`);
   await terminal.expect(width ? "EDITOR_MARKER" : model);
   await sleep(2000);
   if (width) terminal.send("\x15");
-  terminal.send("/stage-id\r");
-  const id = newSessionId ?? ids[name];
-  await terminal.expect(width ? id.slice(0, 8) : id);
   return terminal;
 }
 async function stop(child) {
@@ -456,8 +457,78 @@ try {
     baseUrl: `http://127.0.0.1:${server.address().port}/v1`, api: "openai-completions", apiKey: "synthetic-key-do-not-use",
     models: Object.keys(files).map((name) => ({ id: `fixture-${name}` })),
   } } }));
+  const agentTmp = join(agent, "tmp");
+  const activityRoot = join(agentTmp, "pi-stage-activity");
+  const junction = (target, path) => symlink(target, path, process.platform === "win32" ? "junction" : "dir");
+  const now = Date.now(), old = now - 2 * 86_400_000;
+  const seed = async (dir, sourceId, { suffix = ".json", at = old, mtime = old, v = 1, extra = {} } = {}) => {
+    const stageId = randomUUID();
+    const name = `${stageId}${suffix}`;
+    const path = join(dir, name);
+    await writeFile(path, JSON.stringify({ v, sourceId, stageId, at, name: "Synthetic activity", phase: "ready", ...extra }));
+    await utimes(path, mtime / 1_000, mtime / 1_000);
+    return name;
+  };
+  const externalRoot = join(root, "unrelated", "pi-stage-activity");
+  const externalSource = join(externalRoot, ids.source);
+  await mkdir(externalSource, { recursive: true });
+  const externalHeartbeat = await seed(externalSource, ids.source);
+  // The target looks exactly like an activity tree. Neither cleanup nor the writer may enter it.
+  for (const [path, target] of [[agentTmp, join(root, "unrelated")], [activityRoot, externalRoot]]) {
+    await junction(target, path);
+    const blocked = await start("short", ids.source, false, [], { newSessionId: randomUUID() });
+    assert.deepEqual(await readdir(externalSource), [externalHeartbeat]);
+    await stop(blocked.child);
+    assert.deepEqual(await readdir(externalSource), [externalHeartbeat]);
+    await unlink(path);
+    if (path === agentTmp) await mkdir(agentTmp);
+  }
+  const oldSourceId = randomUUID(), keptSourceId = randomUUID(), linkedSourceId = randomUUID();
+  const oldDir = join(activityRoot, oldSourceId), keptDir = join(activityRoot, keptSourceId);
+  const emptyDir = join(activityRoot, randomUUID());
+  const foreignDir = join(activityRoot, "other-app", oldSourceId);
+  const legacyDir = join(agent, "pi-stage-activity-v1", oldSourceId);
+  const externalDir = join(root, "unrelated", "source");
+  for (const dir of [oldDir, keptDir, emptyDir, foreignDir, legacyDir, externalDir]) await mkdir(dir, { recursive: true });
+  await junction(externalDir, join(activityRoot, linkedSourceId));
+  const foreign = await seed(foreignDir, oldSourceId), legacy = await seed(legacyDir, oldSourceId);
+  await seed(oldDir, oldSourceId);
+  await seed(oldDir, oldSourceId, { suffix: ".json.123.tmp" });
+  await seed(oldDir, oldSourceId, { suffix: `.json.123.${randomUUID()}.tmp` });
+  const kept = await Promise.all([
+    seed(keptDir, keptSourceId, { at: now, mtime: now }),
+    seed(keptDir, keptSourceId, { mtime: now }),
+    seed(keptDir, keptSourceId, { at: now }),
+    seed(keptDir, keptSourceId, { suffix: ".json.123.tmp", mtime: now }),
+    seed(keptDir, keptSourceId, { suffix: `.json.123.${randomUUID()}.tmp`, at: now }),
+    seed(keptDir, keptSourceId, { v: 2 }),
+    seed(keptDir, keptSourceId, { extra: { unknown: true } }),
+    seed(keptDir, oldSourceId),
+    seed(keptDir, keptSourceId, { suffix: ".json.123.other.tmp" }),
+    seed(keptDir, keptSourceId, { suffix: ".txt" }),
+  ]);
+  const external = await seed(externalDir, linkedSourceId);
+  const hardLink = await seed(externalDir, keptSourceId);
+  await link(join(externalDir, hardLink), join(keptDir, hardLink));
+  kept.push(hardLink);
+  const fileLink = await seed(externalDir, keptSourceId);
+  try {
+    await symlink(join(externalDir, fileLink), join(keptDir, fileLink), "file");
+    kept.push(fileLink);
+  } catch (error) {
+    if (process.platform !== "win32" || !["EPERM", "EACCES"].includes(error.code)) throw error;
+    console.log("SKIP: символьная ссылка на файл требует разрешения Windows; junction и жёсткая ссылка проверяются");
+  }
   const freshId = randomUUID();
   const fresh = await start("short", ids.source, false, [{ text: "FIRST_REPLY_AFTER_RELOAD" }], { newSessionId: freshId });
+  assert.ok(!(await readdir(activityRoot)).includes(oldSourceId), "Startup must remove expired files and their empty folder");
+  assert.deepEqual((await readdir(keptDir)).sort(), kept.sort());
+  assert.deepEqual((await readdir(externalDir)).sort(), [external, hardLink, fileLink].sort());
+  assert.ok((await readdir(activityRoot)).includes(linkedSourceId));
+  assert.deepEqual(await readdir(emptyDir), []);
+  assert.deepEqual(await readdir(foreignDir), [foreign]);
+  assert.deepEqual(await readdir(legacyDir), [legacy]);
+  console.log("PASS: запуск убирает только распознанные остатки активности старше суток");
   const findFresh = async () => (await readdir(root)).find((name) => name.endsWith(`${freshId}.jsonl`));
   assert.equal(await findFresh(), undefined, "The new stage must not have a history file yet");
   const reloadAt = fresh.mark();
@@ -504,7 +575,6 @@ try {
   console.log("PASS: цветовые фрагменты всех фаз, Unicode, перенос и отступы виджета");
   assert.ok(!source.text(0).includes("STAGE_FIRST_MESSAGE"));
   assert.ok(!decoy.text(0).includes("┌─ Этапы"));
-  const activityRoot = join(agent, "pi-stage-activity-v1");
   const sourceActivity = join(activityRoot, ids.source);
   const stageFile = join(sourceActivity, `${ids.stage}.json`);
   const published = JSON.parse(await readFile(stageFile, "utf8"));
