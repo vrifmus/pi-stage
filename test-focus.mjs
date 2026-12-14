@@ -14,6 +14,9 @@ const change = '{"event":"pane_focused","client_id":1,"pane_id":"terminal_1"}\n'
 
 const fixtures = [
   { name: "same sole client", focus: true },
+  { name: "new tab uses its stable ID", tabId: "7", focus: true },
+  { name: "new tab does not override a user switch", tabId: "7", event: change },
+  { name: "new tab already focused by creation", tabId: "7", after: state([client(1, target)]) },
   { name: "no interactive clients", before: state([]) },
   { name: "background session placeholder", before: state([client(0, null)]) },
   { name: "another client without a focused pane", before: state([client(1), client(2, null)]) },
@@ -66,8 +69,9 @@ for (const fixture of fixtures) test(fixture.name, async () => {
       if (fixture.throws) throw new Error("fixture");
       return { code: fixture.refusal ? 2 : 0 };
     } };
-    await focusStage(pi, session, source, target, observed, id, () => !fixture.invalid, controller.signal);
-    assert.deepEqual(calls, fixture.focus ? [["zellij", "--session", session, "action", "focus-pane-id", target]] : []);
+    await focusStage(pi, session, source, target, observed, id, () => !fixture.invalid, controller.signal, fixture.tabId);
+    const action = fixture.tabId ? ["go-to-tab-by-id", fixture.tabId] : ["focus-pane-id", target];
+    assert.deepEqual(calls, fixture.focus ? [["zellij", "--session", session, "action", ...action]] : []);
     assert.ok(observers.every((child) => child.stopped));
   } finally {
     childProcess.spawn = realSpawn;

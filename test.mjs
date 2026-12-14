@@ -13,6 +13,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 const [cliArg] = process.argv.slice(2);
 if (!cliArg) throw new Error("Usage: node test.mjs <Pi 1.10.0 dist/bundle/cli.js>");
 const cli = resolve(cliArg);
+const navigationHelp = "↑↓ Navigate · Enter Select · Esc Cancel";
 const intercom = fileURLToPath(new URL("./node_modules/pi-intercom/index.ts", import.meta.url));
 const root = await mkdtemp(join(tmpdir(), "pi-stage-test-"));
 const agent = join(root, "agent");
@@ -145,25 +146,19 @@ async function checkPreviewFocus(preview, showPreview, visibleWidth) {
     },
     onTerminalInput(fn) { listener = fn; return () => { listener = undefined; }; },
   } };
-  for (const [title, notes, labels, key, expected] of [
-    ["Как открыть чат этапа в Zellij?", [], ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"], "\x1b", undefined],
-    ["Перевести ввод в чат этапа?", ["Zellij может сменить фокус при создании панели."], ["Открыть и перейти", "Открыть в фоне"], "\r", "Открыть в фоне"],
-  ]) {
-    const help = "↑↓ Navigate · Enter Select · Esc Cancel";
-    const result = showPreview(ctx, { title, notes, help, actions: labels.map((label) => ({ label, value: label })) });
+  for (const [key, expected] of [["\x1b", undefined], ["\r", "Сплит снизу"]]) {
+    const title = "Как открыть чат этапа в Zellij?";
+    const labels = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"];
+    const result = showPreview(ctx, { title, actions: labels.map((label) => ({ label, value: label })) });
     const frame = widget.render(24);
     assert.match(frame[0], /^┌─ /u);
     assert.match(frame.at(-1), /^└─+┘$/u);
     assert.ok(frame.every((line) => visibleWidth(line) === 24));
     const inner = frame.slice(1, -1).map((line) => line.slice(1, -1).trim()).join(" ");
     assert.ok(inner.includes(`› ${labels[0]}`));
-    assert.ok(inner.includes(help));
+    assert.ok(inner.includes(navigationHelp));
     assert.doesNotMatch(inner, /PgUp\/PgDn/);
-    if (notes.length) {
-      assert.ok(inner.includes(notes[0]));
-      listener("\t");
-      assert.match(widget.render(24).join("\n"), /› Открыть в фоне/u);
-    }
+    if (expected) for (let i = 0; i < 3; i++) listener("\x1b[B");
     listener(key);
     assert.equal(await result, expected);
     assert.equal(widget, undefined);
@@ -267,6 +262,7 @@ async function checkStagePlan(installPlan, installLauncher) {
     await start();
     assert.match(displayed.join("\n"), /КОНЕЦ ПЛАНА/);
     assert.match(displayed.join("\n"), /Предыдущий план/);
+    assert.ok(displayed.join("\n").includes(navigationHelp));
     assert.equal(notices.length, 0);
     const revised = { ...request, task: "Обновлённый план" };
     input = ["\x1b"];
@@ -297,6 +293,7 @@ import { stripVTControlCharacters } from "node:util";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { render } from ${JSON.stringify(fileURLToPath(new URL("./progress.ts", import.meta.url)).replaceAll("\\", "/"))};
 import { preview, showPreview } from ${JSON.stringify(fileURLToPath(new URL("./preview.ts", import.meta.url)).replaceAll("\\", "/"))};
+const navigationHelp = ${JSON.stringify(navigationHelp)};
 ${checkProgressRender.toString()}
 ${checkPreviewFocus.toString()}
 import { installPlan } from ${JSON.stringify(fileURLToPath(new URL("./plan.ts", import.meta.url)).replaceAll("\\", "/"))};
@@ -652,6 +649,7 @@ try {
   await stage.expect(`Получатель: ${ids.source}`, at);
   await stage.expect("└─", at);
   await stage.expect("› Вернуться к этапу", at);
+  await stage.expect(navigationHelp, at);
   assert.ok(!stage.text(at).includes("Предпросмотр итога"));
   assert.ok(!stage.text(at).includes("│ PREVIEW_END"));
   at = stage.mark(); stage.send("\x1b[6~"); await stage.expect("PgUp/PgDn: 9–16", at);

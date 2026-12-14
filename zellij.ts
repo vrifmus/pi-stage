@@ -10,8 +10,6 @@ import { showPreview } from "./preview.ts";
 import { focusStage, observeSource } from "./zellij-focus.ts";
 
 const placements = ["Авто", "Стек", "Сплит справа", "Сплит снизу", "Вкладка"] as const;
-const openModes = ["Открыть и перейти", "Открыть в фоне"] as const;
-const menuHelp = "↑↓ Navigate · Enter Select · Esc Cancel";
 const menuActions = <T extends string>(labels: readonly T[]) => labels.map((label) => ({ label, value: label }));
 const ownership = Symbol.for("pi-stage/zellij-launch-v1");
 type OwnedPane = { session: string; pane: string; stageId: string; sourceId: string };
@@ -97,18 +95,9 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       try { observed = observeSource(session, parent, signal); }
       catch { /* Missing focus observation must not prevent launch. */ }
       const selected = await showPreview(ctx, {
-        title: "Как открыть чат этапа в Zellij?", actions: menuActions(placements), help: menuHelp,
+        title: "Как открыть чат этапа в Zellij?", actions: menuActions(placements),
       }, signal);
       if (signal?.aborted || !selected || !valid(ctx)) return cancelled();
-      const mode = await showPreview(ctx, {
-        title: "Перевести ввод в чат этапа?", actions: menuActions(openModes), help: menuHelp,
-        notes: ["Zellij может сменить фокус при создании панели."],
-      }, signal);
-      if (signal?.aborted || !mode || !valid(ctx)) return cancelled();
-      if (mode === openModes[1]) {
-        observed?.stop();
-        observed = undefined;
-      }
       const stageId = randomUUID();
       directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
       const file = join(directory, "launch.json");
@@ -117,6 +106,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
         session, parent, stageId, sourceId: ctx.sessionManager.getSessionId(), name, task,
         cli: resolve(process.argv[1]), args: childArgs(ctx, stageId), env,
       }), { mode: 0o600, flag: "wx" });
+      await observed?.initial;
       if (signal?.aborted || !valid(ctx)) return cancelled();
       const command = ["--", process.execPath, wrapper, file];
       const tab = selected === placements[4];
@@ -141,7 +131,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       await writeFile(join(directory, "start"), "", { mode: 0o600, flag: "wx" });
       started = true;
       if (observed) {
-        void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal);
+        void focusStage(pi, session, parent, pane, observed, client, () => valid(ctx), signal, tab ? id : undefined);
         observed = undefined; // Focus owns the observation and never gates launch.
       }
       // Pin the confirmed pane title independently of the tab name or terminal title.
@@ -165,7 +155,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
   pi.registerTool({
     name: "stage_open",
     label: "Открыть чат этапа",
-    description: "Если пользователь уже словами согласовал тот же план и связанный отдельный чат, открыть меню размещения и фокуса без повторной приёмки плана.",
+    description: "Если пользователь уже словами согласовал тот же план и связанный отдельный чат, открыть меню размещения без повторной приёмки плана.",
     promptGuidelines: ["Перед вызовом stage_open прочитай скилл stage-workflow и адаптер Pi. Не вызывай stage_open после stage_plan: при отдельном выборе stage_plan сам запускает лаунчер."],
     parameters: Type.Object({
       name: Type.String({ description: "Короткое нейтральное имя этапа", maxLength: 60 }),

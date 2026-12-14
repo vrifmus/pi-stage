@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -23,6 +23,13 @@ const root = await mkdtemp(join(tmpdir(), "pi-stage-native-"));
 const session = `pi-stage-native-${randomUUID()}`;
 const agent = join(root, "agent"), config = join(root, "config.kdl"), audit = join(root, "audit.ts");
 const source = join(root, "source.jsonl"), decoy = join(root, "decoy.jsonl"), render = join(root, "render.vt");
+const inputFile = join(root, "client-input");
+let clientInputIndex = 0;
+async function clientInput(value) {
+  const file = inputFile + clientInputIndex++;
+  await writeFile(`${file}.tmp`, value, { encoding: "ascii" });
+  await rename(`${file}.tmp`, file);
+}
 const stagePackage = fileURLToPath(new URL(".", import.meta.url));
 const sourceId = randomUUID(), decoyId = randomUUID();
 const title = `${placement === "stack" || placement === "tab" ? "-" : ""}Этап & $(fixture) "тест"`;
@@ -79,7 +86,7 @@ const server = createServer(async (req, res) => {
 let native;
 try {
   await mkdir(agent);
-  await writeFile(config, "session_serialization false\nweb_server false\nshow_startup_tips false\nshow_release_notes false\n");
+  await writeFile(config, "session_serialization false\nweb_server false\nshow_startup_tips false\nshow_release_notes false\nstacked_pane_list false\n");
   await writeFile(audit, `import { readFileSync } from 'node:fs';
 export default (pi) => {
   let channel;
@@ -116,16 +123,24 @@ export default (pi) => {
   const options = { cwd: root, env, stdio: "ignore" };
   if (ptyPackages) {
     const zellijExe = (await command("where.exe", ["zellij"], options)).stdout.trim().split(/\r?\n/)[0];
-    const driver = `import sys
+    const driver = `import sys, threading, time
+from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 from winpty import PtyProcess
-p = PtyProcess.spawn(sys.argv[3:], dimensions=(42, 140))
+p = PtyProcess.spawn(sys.argv[4:], dimensions=(42, 140))
+def send_input():
+    for index in range(2):
+        path = Path(sys.argv[3] + str(index))
+        while not path.exists():
+            time.sleep(0.05)
+        p.write(path.read_bytes().decode("ascii"))
+threading.Thread(target=send_input, daemon=True).start()
 with open(sys.argv[2], 'wb', buffering=0) as capture:
     try:
         while p.isalive(): capture.write(p.read().encode('utf-8'))
     except EOFError:
         pass`;
-    native = spawn("python", ["-B", "-c", driver, ptyPackages, render, zellijExe, ...start], options);
+    native = spawn("python", ["-B", "-c", driver, ptyPackages, render, inputFile, zellijExe, ...start], options);
   } else native = spawn("zellij", start, options);
   native.on("error", () => {});
   native.unref();
@@ -139,6 +154,11 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   assert.match(manual, /^terminal_\d+$/);
   await visible(manual, "INITIAL_FIXTURE");
   await action("hide-floating-panes", "--tab-id", "0");
+  if (ptyPackages) {
+    await action("focus-pane-id", parent);
+    await until("Тестовый клиент не на исходной панели", async () =>
+      (await action("list-clients")).includes(parent));
+  }
   await sleep(500);
   await enter(parent, "/skill:stage-workflow");
   await until("Скилл stage-workflow не загружен по команде", () => fixtureRequests.some(({ messages }) => messages.some((message) => {
@@ -162,22 +182,6 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   assert.deepEqual(await paneIdentities(), before, "Cancellation changed the panes");
   assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
   console.log("PASS: отмена размещения в нативном Zellij — новых панелей и сессий нет");
-
-  await enter(parent, "LAUNCH_FIXTURE_CANCEL_INPUT");
-  await visible(parent, "Как открыть чат этапа в Zellij?");
-  await keys(parent, 13);
-  await visible(parent, "┌─ Перевести ввод в чат этапа?");
-  await visible(parent, "Zellij может сменить фокус");
-  await visible(parent, "панели.");
-  await visible(parent, "│ › Открыть и перейти");
-  await visible(parent, "Открыть в фоне");
-  await visible(parent, menuHelp);
-  await keys(parent, 27);
-  await until("Второй выбор не отменён", async () => (await records(source)).filter(
-    (entry) => entry.message?.toolName === "stage_open" && entry.message.details?.status === "cancelled").length === 2);
-  assert.deepEqual(await paneIdentities(), before, "Cancelling the input choice changed the panes");
-  assert.equal((await readdir(root)).filter((f) => f.endsWith(".jsonl")).length, 2);
-  console.log("PASS: отмена выбора перевода ввода — новых панелей и сессий нет");
 
   const planChoice = "Открыть отдельный чат";
   async function showPlan(marker) {
@@ -240,25 +244,17 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   await visible(parent, "Как открыть чат этапа в Zellij?");
   await keys(parent, 27);
   await checkPlan(["cancelled", "declined", "here", "cancelled"]);
-  await showPlan("PLAN_FIXTURE_ESCAPE_FOCUS");
-  await pickPlan(2);
-  await visible(parent, "Как открыть чат этапа в Zellij?");
-  await keys(parent, 13);
-  await visible(parent, "Открыть в фоне");
-  await keys(parent, 27);
-  await checkPlan(["cancelled", "declined", "here", "cancelled", "cancelled"]);
-  console.log("PASS: stage_plan показал план; отказ, работа здесь и Esc на каждом шаге не создали панели или истории");
+  console.log("PASS: stage_plan показал план; отказ, работа здесь и Esc не создали панели или истории");
 
   await showPlan("PLAN_FIXTURE_OPEN");
   await pickPlan(2);
   await visible(parent, "Как открыть чат этапа в Zellij?");
   // Auto, Stack, Right split, Lower split, Tab.
   for (let i = 0; i < placementIndex; i++) await keys(parent, 27, 91, 66);
-  await keys(parent, 13);
-  await visible(parent, "Открыть и перейти");
-  if (placement === "tab") await keys(parent, 27, 91, 66); // Open the tab in the background.
-  let renderStart = ptyPackages ? (await stat(render)).size : 0;
-  await keys(parent, 13);
+  const renderStart = ptyPackages ? (await stat(render)).size : 0;
+  // Confirm with a real keystroke so Zellij has a last-active client to route focus to.
+  if (ptyPackages) await clientInput("\r");
+  else await keys(parent, 13);
   const stageFile = await until("Pi не записал новую историю этапа", async () => {
     const file = (await readdir(root)).find((f) => f.endsWith(".jsonl") && !["source.jsonl", "decoy.jsonl"].includes(f));
     if (file) return join(root, file);
@@ -305,13 +301,22 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
     JSON.parse(await panes()).find((row) => !row.is_plugin && row.id === childRow.id)?.title === title);
   if (placement === "tab") {
     assert.notEqual(childRow.tab_id, rows.find((row) => !row.is_plugin && `terminal_${row.id}` === parent).tab_id);
-    const childTab = await until("Zellij не сохранил имя вкладки", async () =>
+    await until("Zellij не сохранил имя вкладки", async () =>
       JSON.parse(await action("list-tabs", "--json")).find((tab) => tab.tab_id === childRow.tab_id && tab.name === title));
-    // Expose the new tab bar explicitly; this is not a test of automatic focus.
-    renderStart = (await stat(render)).size;
-    await action("go-to-tab", String(childTab.position + 1));
   }
   if (ptyPackages) {
+    // Send through the attached terminal, not via a pane-addressed action.
+    await until(`Zellij не передал фокус этапу (${placement})`, async () => (await action("list-clients")).includes(child));
+    const marker = "CLIENT_INPUT_FIXTURE";
+    await clientInput(marker + "\r");
+    await until(`Ввод клиента не дошёл до этапа (${placement})`, async () => {
+      const received = (entries) => entries.some((entry) => entry.message?.role === "user" &&
+        entry.message.content?.some((part) => part.text === marker));
+      assert.ok(!received(await records(source)), `Ввод клиента остался на источнике (${placement})`);
+      const entries = await records(stageFile);
+      return received(entries) && entries.at(-1)?.message?.role === "assistant";
+    });
+    console.log(`PASS: ввод подключённого клиента попал в этап (${placement})`);
     await until(`Заголовок ${placement} не отрисован клиентом Zellij`, async () => {
       const vt = (await readFile(render)).subarray(renderStart).toString("utf8");
       // Ignore OSC window titles. Match a tab on row 1, or a label inside a pane frame.
@@ -343,11 +348,16 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
 
   async function send() { await enter(child, "/stage-finish"); await visible(child, "┌─ Итог"); await keys(child, 9); await keys(child, 13); }
   const callsBeforeSend = fixtureRequests.length;
+  // In a classic stack, only the expanded member can render the widget or the preview.
+  const reveal = async (pane) => { if (ptyPackages && placement === "stack") await action("focus-pane-id", pane); };
+  await reveal(parent);
   await visible(parent, "┌─ Этапы");
+  await reveal(child);
   await send();
   const [delivered] = await until("Основной Pi не записал результат", async () => { const entries = await results(); if (entries.length) return entries; });
   assert.equal(delivered.content, resultText);
   const heartbeat = join(agent, "tmp", "pi-stage-activity", sourceId, `${delivered.details.stageId}.json`);
+  await reveal(parent);
   await until("После записи итога виджет не исчез", async () => !(await screen(parent)).includes("┌─ Этапы"));
   const readHeartbeat = async () => JSON.parse(await readFile(heartbeat, "utf8"));
   const hiddenAt = (await readHeartbeat()).at;
@@ -376,6 +386,7 @@ with open(sys.argv[2], 'wb', buffering=0) as capture:
   await writeFile(join(root, "foreign.json"), JSON.stringify(delivered.details));
   await enter(manual, "/fixture-foreign-ack");
   await visible(manual, "FOREIGN_SENT");
+  await reveal(child);
   await visible(child, "Нет подтверждения записи");
   assert.equal((await results()).length, 1);
   await send();
@@ -421,7 +432,7 @@ await import(pathToFileURL(process.argv[1]).href);`);
     console.log('DIAG_SOURCE_TOOLS', (await records(source)).filter((e) => e.message?.role === 'toolResult').map((e) => e.message.content[0]?.text));
     for (const row of rows.filter((r) => !r.is_plugin)) {
       const screenText = await screen(row.pane_id ?? `terminal_${row.id}`).catch(() => '');
-      console.log('DIAG_SCREEN', screenText.match(/^[^\n]*?(?:pi-stage:|Error:|Cannot|command not found|Как открыть чат этапа|FIXTURE_READY|Увеличьте|не удалось|Итог|приёмк|подтвержден)[^\n]*/gim)?.map((line) => line.replaceAll(root, '<tmp>')));
+      console.log('DIAG_SCREEN', screenText.match(/^[^\n]*?(?:pi-stage:|Error:|Cannot|command not found|Как открыть чат этапа|FIXTURE_READY|Resize window|не удалось|Итог|приёмк|подтвержден)[^\n]*/gim)?.map((line) => line.replaceAll(root, '<tmp>')));
     }
   }
   throw error;

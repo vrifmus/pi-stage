@@ -131,8 +131,6 @@ except EOFError:
   await enter(main.pane, "LAUNCH_FIXTURE");
   await visible(main.pane, "Как открыть чат этапа");
   await keys(main.pane, 27, 91, 66, 27, 91, 66, 27, 91, 66, 13);
-  await visible(main.pane, "Перевести ввод");
-  await keys(main.pane, 27, 91, 66, 13);
   const child = await start(0, (row) => row.stage);
   assert(child.owned);
   await visible(child.pane, "FIXTURE_READY");

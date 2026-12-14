@@ -6,18 +6,20 @@ function canReadFocus(tui: TUI): tui is TUI & { getFocusedComponent(): Component
   return "getFocusedComponent" in tui && typeof tui.getFocusedComponent === "function";
 }
 
+const navigationHelp = "↑↓ Navigate · Enter Select · Esc Cancel";
+const resizeHelp = "Resize window · Esc";
+
 type PreviewOptions<T extends string> = {
   title: string;
   text?: string;
   notes?: string[];
-  help?: string;
   warning?: string;
   actions: { value: T; label: string }[];
   copyText?: (text: string) => Promise<void>;
 };
 
 export function showPreview<T extends string>(ctx: ExtensionContext, options: PreviewOptions<T>, signal?: AbortSignal) {
-  const { title, text, notes = [], help, warning, copyText } = options;
+  const { title, text, notes = [], warning, copyText } = options;
   const hasText = text !== undefined;
   // Render the literal source, not a Markdown projection that could hide parts of it.
   const lines = (text ?? "").split(/\r?\n/).map((line) => replaceControlCharacters(line.replaceAll("\t", "    ")));
@@ -75,21 +77,22 @@ export function showPreview<T extends string>(ctx: ExtensionContext, options: Pr
         capturesViewportInput: true,
         render(width: number) {
           shown = width >= 24 && tui.terminal.rows >= 13;
-          if (!shown) return [truncateToWidth("Увеличьте окно · Esc", width)];
+          if (!shown) return [truncateToWidth(resizeHelp, width)];
           const inner = width - 4;
           if (widthCache !== width) {
             wrapped = lines.flatMap((line) => wrapTextWithAnsi(line, inner));
             contextLines = notes.flatMap((line) => wrapTextWithAnsi(line, inner));
-            helpLines = help ? wrapTextWithAnsi(help, inner) : [];
+            helpLines = wrapTextWithAnsi(navigationHelp, inner);
             actionLines = actions.map(({ label }) => wrapTextWithAnsi(label, inner - 2));
             widthCache = width;
           }
           const hasContext = hasText || contextLines.length > 0;
-          const chrome = 2 + Number(hasText) + Number(hasContext) + Math.max(1, helpLines.length) +
+          const status = copyStatus || warning;
+          const chrome = 2 + Number(hasText) + Number(hasContext) + helpLines.length +
             contextLines.length + actionLines.reduce((sum, lines) => sum + lines.length, 0);
-          shown = chrome + Number(hasText) <= tui.terminal.rows - 3;
-          if (!shown) return [truncateToWidth("Увеличьте окно · Esc", width)];
-          page = Math.max(1, Math.floor(tui.terminal.rows * 0.6) + 1 - chrome);
+          shown = chrome + Number(hasText) + Number(!!(warning || copyText)) <= tui.terminal.rows - 3;
+          if (!shown) return [truncateToWidth(resizeHelp, width)];
+          page = Math.max(1, Math.floor(tui.terminal.rows * 0.6) + 1 - chrome - Number(!!status));
           last = Math.max(0, wrapped.length - page);
           offset = Math.min(offset, last);
           const border = (s: string) => theme.fg("borderAccent", s);
@@ -108,8 +111,8 @@ export function showPreview<T extends string>(ctx: ExtensionContext, options: Pr
               const selectedLine = `${selected === i && j === 0 ? "› " : "  "}${line}`;
               return row(selected === i ? theme.fg("accent", selectedLine) : selectedLine);
             })),
-            ...(helpLines.length ? helpLines.map((line) => row(theme.fg("dim", line))) :
-              [row(theme.fg(warning ? "warning" : "dim", copyStatus || warning || "↑↓ выбор · Enter · Esc"))]),
+            ...(status ? [row(theme.fg(warning ? "warning" : "dim", status))] : []),
+            ...helpLines.map((line) => row(theme.fg("dim", line))),
             border(`└${"─".repeat(width - 2)}┘`),
           ];
         },

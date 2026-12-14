@@ -53,16 +53,17 @@ export function observeSource(session: string, pane: string, signal?: AbortSigna
 }
 
 export async function focusStage(pi: ExtensionAPI, session: string, source: string, target: string,
-  observed: ReturnType<typeof observeSource>, client: number | undefined, valid: () => boolean, signal?: AbortSignal) {
+  observed: ReturnType<typeof observeSource>, client: number | undefined, valid: () => boolean, signal?: AbortSignal, tabId?: string) {
   try {
     if (client === undefined || observed.client !== client || signal?.aborted || !valid()) return;
     const latest = observeSource(session, source, signal);
     try {
       await latest.initial;
       if (latest.client !== client || observed.client !== client || signal?.aborted || !valid()) return;
-      // 0.46.1 routes this action to the last active client, not to ZELLIJ_PANE_ID.
-      // This is a best-effort check, not an atomic compare-and-focus operation.
-      await pi.exec("zellij", ["--session", session, "action", "focus-pane-id", target], { signal, timeout: 750 });
+      // 0.46.1 can accept focus-pane-id without switching tabs. A new stage tab starts with one terminal.
+      // The client check and the action are not atomic.
+      const action = tabId === undefined ? ["focus-pane-id", target] : ["go-to-tab-by-id", tabId];
+      await pi.exec("zellij", ["--session", session, "action", ...action], { signal, timeout: 750 });
     } finally { latest.stop(); }
   } catch { /* Focus is optional; do not retry or undo a user's focus change. */ }
   finally { observed.stop(); }
