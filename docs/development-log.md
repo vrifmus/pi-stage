@@ -72,15 +72,21 @@
 
 ### Черновик issue для Pi — не опубликован
 
-**Allow the CLI to set `parentSession` when creating a session with `--session-id`**
+**Allow the CLI to create an empty child session**
 
-On Pi 1.9.0, `SessionManager.create(cwd, sessionDir, { id, parentSession })` can create an empty session linked to a parent without copying its messages. The built-in `/resume` selector displays the relationship in Threaded mode. The interactive CLI can create a session with `--session-id`, but has no way to set `parentSession` at creation.
+**What do you want to change?**
 
-`pi-stage` launches independent chats in separate terminal panes. We'd like those chats to appear under the originating session in `/resume` while keeping their own UUID, history, and context. An SDK launcher can do this, but does not preserve the CLI’s full project-trust flow. Writing the session header ourselves would couple the extension to Pi’s on-disk format.
+Add a CLI option such as `--parent-session <path>` that sets `parentSession` when creating a session. The child starts with no messages from the parent and appears under it in `/resume` in Threaded mode. If `--session-id` resolves to an existing session, don’t change its parent.
 
-Would you accept a CLI option such as `--parent-session <path>`? It would apply only when creating a new session, would not copy any messages, and would never change the parent of an existing session. The normal CLI startup and trust checks would stay in place.
+**Why?**
 
-**Проверка upstream (2026-12-13):** в последнем стабильном релизе [v1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) и в просмотренном `main` (`db59616a6ff1`) штатный CLI по-прежнему не принимает `--parent-session`. `--session-id` открывает существующий чат или создаёт новый, а `--fork` создаёт ветку с историей, а не независимый пустой чат. [Issue #1108](https://github.com/earendil-works/pi/issues/1108) и слитый [PR #1124](https://github.com/earendil-works/pi/pull/1124) относятся к отображению дерева; [PR #2095](https://github.com/earendil-works/pi/pull/2095) предлагал настройку ID в `SessionManager.newSession()`, а не передачу родителя из CLI, и не был слит. По поиску открытых и закрытых issues и PR точного аналога этого запроса не найдено.
+In `pi-stage`, I launch separate Pi chats in terminal panes. I want to find each chat under the one it came from without bringing the parent’s conversation into the new chat. On Pi 1.10.0, `--session-id` can create an empty chat but can’t link it to a parent; `--fork` copies history.
+
+**How?**
+
+Pass the parent file path to `SessionManager.create` on the CLI’s new-session path. Keep normal startup and project-trust checks unchanged.
+
+**Проверка upstream (2026-12-13):** сверили `--help` установленного Pi [v1.10.0](https://github.com/earendil-works/pi/releases/tag/v1.10.0) (последнего стабильного релиза) и исходники CLI на `main` (`0e2afac2db7f`). Опции `--parent-session` нет; `--session-id` открывает существующий чат или создаёт новый, а `--fork` создаёт ветку с историей. Вложение в Threaded проверяли на Pi 1.9.0; на 1.10.0 этот UI-тест не повторяли. [Issue #1108](https://github.com/earendil-works/pi/issues/1108) и слитый [PR #1124](https://github.com/earendil-works/pi/pull/1124) относятся к отображению дерева; [PR #2095](https://github.com/earendil-works/pi/pull/2095) предлагал настройку ID в `SessionManager.newSession()`, а не передачу родителя из CLI, и не был слит. По поиску открытых и закрытых issues и PR точного аналога этого запроса не найдено.
 
 ### Черновик для обсуждения Pi — эксклюзивная запись JSONL
 
