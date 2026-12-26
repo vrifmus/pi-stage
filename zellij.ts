@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
-import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { CURRENT_SESSION_VERSION, getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { showPreview } from "./preview.ts";
 import { focusStage, observeSource } from "./zellij-focus.ts";
@@ -85,6 +85,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
     name = name.trim();
     opening = true;
     let directory: string | undefined;
+    let sessionFile: string | undefined;
     let started = false;
     let observed: ReturnType<typeof observeSource> | undefined;
     try {
@@ -99,6 +100,19 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       }, signal);
       if (signal?.aborted || !selected || !valid(ctx)) return cancelled();
       const stageId = randomUUID();
+      // Pre-create the session header: the child Pi resolves --session-id by scanning headers via
+      // SessionManager.findById and otherwise warns and starts a fresh session. The child appends
+      // its entries to this file; a failed launch must not leave an empty session in /resume.
+      const sessionTimestamp = new Date().toISOString();
+      sessionFile = join(ctx.sessionManager.getSessionDir(), `${sessionTimestamp.replace(/[:.]/g, "-")}_${stageId}.jsonl`);
+      await mkdir(dirname(sessionFile), { recursive: true });
+      await writeFile(sessionFile, JSON.stringify({
+        type: "session",
+        version: CURRENT_SESSION_VERSION,
+        id: stageId,
+        timestamp: sessionTimestamp,
+        cwd: ctx.cwd,
+      }) + "\n", { mode: 0o600, flag: "wx" });
       directory = await mkdtemp(join(tmpdir(), "pi-stage-launch-"));
       const file = join(directory, "launch.json");
       const env = Object.fromEntries(["PI_INTERCOM_SCOPE_ID", "PI_INTERCOM_TRANSPORT", "PI_INTERCOM_TCP"].map((key) => [key, process.env[key] ?? null]));
@@ -149,6 +163,7 @@ export function installLauncher(pi: ExtensionAPI, valid: (ctx: ExtensionContext)
       opening = false;
       observed?.stop();
       if (directory && !started) await rm(directory, { recursive: true, force: true }).catch(() => {});
+      if (sessionFile && !started) await rm(sessionFile, { force: true }).catch(() => {});
     }
   }
 
